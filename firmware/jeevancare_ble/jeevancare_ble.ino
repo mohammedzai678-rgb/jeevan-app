@@ -25,7 +25,7 @@ static uint8_t reminderCount = 3;
 
 // Button self-test: open Serial Monitor at 115200 baud. Startup prints the
 // idle pin levels; each raw and debounced press/release prints a [BTN_TEST]
-// line. SOS is active-low on GPIO 27 (or BOOT GPIO 0) and needs a 1.5 s hold.
+// line. One debounced press of SOS GPIO 27 (or BOOT GPIO 0) sends SOS.
 // Medicine is active-low on GPIO 21 and responds to a short press. Wire each
 // button between its GPIO and GND; INPUT_PULLUP supplies the idle HIGH level.
 struct ButtonInput {
@@ -759,9 +759,8 @@ void setup() {
 
   if (DEBUG_MODE) {
     Serial.println("Setup complete. BLE advertising; phone handles internet upload.");
-    Serial.printf("[BTN_TEST] Serial Monitor 115200: SOS GPIO %d (active LOW; hold %lu ms), medicine GPIO %d (active LOW; tap). BOOT GPIO %d is also an SOS fallback.\n",
-                  SOS_BUTTON_PIN, (unsigned long)SOS_HOLD_MS,
-                  MEDICINE_BUTTON_PIN, BOOT_BUTTON_PIN);
+    Serial.printf("[BTN_TEST] Serial Monitor 115200: SOS GPIO %d (active LOW; one press), medicine GPIO %d (active LOW; tap). BOOT GPIO %d is also an SOS fallback.\n",
+                  SOS_BUTTON_PIN, MEDICINE_BUTTON_PIN, BOOT_BUTTON_PIN);
     Serial.println("[BTN_TEST] Each button must connect its GPIO to GND when pressed. Watch for startup HIGH/released and press LOW/PRESSED lines.");
   }
 }
@@ -912,37 +911,12 @@ void loop() {
   pollButton(bootButtonInput, now);
   const bool sosPressed = sosButtonInput.pressed || bootButtonInput.pressed;
   static bool sosWasPressed = false;
-  static unsigned long sosPressedAt = 0;
-  static unsigned long lastSosTriggeredAt = 0;
-  static bool sosTriggeredForPress = false;
 
   if (sosPressed && !sosWasPressed) {
-    sosPressedAt = now;
-    sosTriggeredForPress = false;
-    if (BUTTON_DIAGNOSTICS) {
-      Serial.printf("[BTN_TEST] Hold SOS for %lu ms to trigger.\n",
-                    (unsigned long)SOS_HOLD_MS);
-    }
-  } else if (!sosPressed && sosWasPressed) {
-    if (!sosTriggeredForPress && BUTTON_DIAGNOSTICS) {
-      Serial.printf("[BTN_TEST] SOS released after %lu ms; no alert sent.\n",
-                    (unsigned long)(now - sosPressedAt));
-    }
-    sosPressedAt = 0;
-    sosTriggeredForPress = false;
-  }
-
-  if (sosPressed && !sosTriggeredForPress &&
-      now - sosPressedAt >= SOS_HOLD_MS) {
-    sosTriggeredForPress = true;
-    if (lastSosTriggeredAt == 0 ||
-        now - lastSosTriggeredAt >= SOS_COOLDOWN_MS) {
-      lastSosTriggeredAt = now;
-      if (BUTTON_DIAGNOSTICS) Serial.println("[BTN_TEST] SOS hold accepted.");
-      triggerHardwareSos();
-    } else if (BUTTON_DIAGNOSTICS) {
-      Serial.println("[BTN_TEST] SOS ignored: cooldown is still active.");
-    }
+    if (BUTTON_DIAGNOSTICS) Serial.println("[BTN_TEST] SOS single press accepted.");
+    triggerHardwareSos();
+  } else if (!sosPressed && sosWasPressed && BUTTON_DIAGNOSTICS) {
+    Serial.println("[BTN_TEST] SOS button released.");
   }
   sosWasPressed = sosPressed;
 

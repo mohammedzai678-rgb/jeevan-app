@@ -1,6 +1,7 @@
 ﻿"""RAG assistant: hybrid retrieval over the shared knowledge base + the user's own documents, streamed over SSE."""
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import time
@@ -22,12 +23,12 @@ PROFILE_TTL_S = 300
 
 class Turn(BaseModel):
     role: str
-    content: str = Field(max_length=4000)
+    content: str
 
 
 class ChatBody(BaseModel):
-    message: str = Field(min_length=1, max_length=2000)
-    history: list[Turn] = Field(default_factory=list, max_length=20)
+    message: str = Field(min_length=1)
+    history: list[Turn] = Field(default_factory=list)
     device_id: Optional[str] = None
 
 
@@ -115,14 +116,21 @@ async def chat(body: ChatBody, request: Request, user: User = Depends(current_us
             yield _sse("emergency", {"message": "This may be an emergency. Call your local emergency number or press SOS now."})
 
         await _ensure_user_docs(ctx, user.id)
-        hits = await run_in_threadpool(ctx.index.search, _retrieval_query(body.message, body.history), user.id, 5)
+        hits, profile = await asyncio.gather(
+            run_in_threadpool(
+                ctx.index.search,
+                _retrieval_query(body.message, body.history),
+                user.id,
+                5,
+            ),
+            _profile_text(ctx, user.id),
+        )
         sources = [
             {"n": i, "title": h.chunk.source, "heading": h.chunk.heading, "private": h.chunk.owner is not None, "snippet": h.chunk.text[:220]}
             for i, h in enumerate(hits, 1)
         ]
         yield _sse("meta", {"sources": sources, "retrieval_ms": int((time.perf_counter() - t0) * 1000), "emergency": emergency})
 
-        profile = await _profile_text(ctx, user.id)
         vitals = _vitals_text(ctx, user.id, body.device_id)
         prompt = llm.build_prompt(body.message, hits, profile, vitals)
 

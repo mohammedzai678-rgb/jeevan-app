@@ -6,6 +6,7 @@ Open `walking_stick_esp32.ino` in Arduino IDE and select **ESP32 Dev Module**. T
 
 ## Pin map
 
+- Orientation: hold the stick normally and face forward. **Left** means the user's left, **front/middle** is straight ahead, and **right** means the user's right.
 - HC-SR04 left: TRIG GPIO 5, ECHO GPIO 34
 - HC-SR04 front: TRIG GPIO 18, ECHO GPIO 35
 - HC-SR04 right: TRIG GPIO 19, ECHO GPIO 32
@@ -17,6 +18,6 @@ A right-side obstacle requests a left signal and phone prompt; a left-side obsta
 
 ## Bluetooth and phone location
 
-The stick advertises as `Jeevan-Stick` and uses the same GATT service UUIDs and 100-byte MTU as the separate VitaWatch. To fit that MTU, the ESP32 sends each JSON reading as ordered BLE notification chunks; the app reassembles the line. The app filters by the stick name and saves its connection separately from the watch. `test_led` flashes both turn LEDs three times.
+The stick advertises as `Jeevan-Stick` and uses the same GATT service UUIDs as the separate VitaWatch. It waits 0.5 seconds after a phone connects, then sends readings at up to 10 Hz in ordered 20-byte BLE notification chunks; this also works before Android negotiates a larger MTU. Obstacle decisions use a single complete left/front/right sweep after the sensor median filter, and the phone speaks a changed safety instruction immediately. Combined front-and-side hazards name both the blocked zones and the safe direction. The app reassembles the line and saves the stick connection separately from the watch. `test_led` flashes both turn LEDs three times.
 
 When the Walking Stick screen is open, the phone requests location permission and sends the phone's GPS fix as the person's location. It also relays the BLE sensor readings to the cloud about once per second. These cloud features need the phone's internet connection; the stick itself remains Bluetooth-only. Foreground GPS tracking stops when the screen closes.

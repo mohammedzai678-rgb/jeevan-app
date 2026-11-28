@@ -17,6 +17,7 @@ import '../data/ble_service.dart';
 import '../data/live_service.dart';
 import '../data/medication_reminder_service.dart';
 import '../data/models.dart';
+import '../data/offline_sms_service.dart';
 import '../data/secure_store.dart';
 import '../data/stick_ble_service.dart';
 import '../data/supabase_service.dart';
@@ -634,7 +635,12 @@ class SosController extends StateNotifier<SosState> {
           'Agora Video Link: $initialVideoUrl',
     );
 
-    // The SOS endpoint owns delivery so saved contacts receive only one alert.
+    // ── Always fire device SMS immediately, in parallel with the backend ──────
+    // SMS goes directly from the device SIM every time SOS is pressed —
+    // online or offline — so emergency contacts always get the message.
+    unawaited(_sendDirectSms(contacts, lat, lng, localRoomId));
+
+    // The SOS endpoint owns backend delivery (WhatsApp, Email, Agora room).
     try {
       final api = _ref.read(apiProvider);
       final watch = _ref.read(devicesProvider).bleWatch;
@@ -656,7 +662,9 @@ class SosController extends StateNotifier<SosState> {
               medications: _profileValues(_ref.read(storeProvider).medications),
               contacts: [
                 for (final contact in currentContacts()) contact.toJson()
-              ])
+              ],
+              eventId: localEventId,
+              roomId: localRoomId)
           .timeout(const Duration(seconds: 6));
 
       if (state.active) {
@@ -681,9 +689,41 @@ class SosController extends StateNotifier<SosState> {
         );
         _startTracking(updatedEvent.eventId);
       }
-    } catch (_) {
-      // Keep optimistic active SOS state so the green Safe button and Agora link remain active even offline.
+    } catch (e) {
+      // Keep optimistic active SOS state so the green Safe button and Agora link remain active.
       _startTracking(localEventId);
+    }
+  }
+
+  /// Sends the SOS message directly from the device SIM on **every SOS trigger**.
+  ///
+  /// This runs in parallel with the backend call so emergency contacts receive
+  /// an SMS regardless of internet connectivity.  Only the profile-saved
+  /// emergency contact phone numbers are used — no access to the device's
+  /// contacts or phone book.
+  Future<void> _sendDirectSms(
+    List<SosContactInfo> contacts,
+    double lat,
+    double lng,
+    String roomId,
+  ) async {
+    final phones =
+        contacts.map((c) => c.phone).where((p) => p.isNotEmpty).toList();
+    if (phones.isEmpty) return;
+
+    final msg = formatSosMessage(
+        lat: lat == 0 ? null : lat,
+        lng: lng == 0 ? null : lng,
+        roomOverride: roomId);
+
+    final result =
+        await OfflineSmsService.sendToAll(phones: phones, message: msg);
+
+    if (state.active && result.anySuccess) {
+      state = state.copyWith(
+        statusMessage:
+            '${state.statusMessage ?? ''}\n📱 SMS sent to ${result.sentCount} contact(s) via your SIM.',
+      );
     }
   }
 
@@ -887,9 +927,7 @@ class ChatController extends StateNotifier<List<ChatMessage>> {
         ..headers['Accept'] = 'text/event-stream'
         ..body = jsonEncode({
           'message': q,
-          'history': history.length > 16
-              ? history.sublist(history.length - 16)
-              : history,
+          'history': history,
           'device_id': _ref.read(devicesProvider).selected
         });
       final res = await client.send(req).timeout(const Duration(seconds: 20));

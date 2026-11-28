@@ -66,12 +66,12 @@ async def stream_gemini(
     history: list[dict[str, str]],
     *,
     system_instruction: Optional[str] = None,
-    max_output_tokens: int = 3000,
+    max_output_tokens: int = 8192,
 ) -> AsyncIterator[str]:
     contents: list[dict[str, Any]] = []
-    for turn in history[-8:]:
+    for turn in history:
         role = "user" if turn.get("role") == "user" else "model"
-        contents.append({"role": role, "parts": [{"text": str(turn.get("content", ""))[:2000]}]})
+        contents.append({"role": role, "parts": [{"text": str(turn.get("content", ""))}]})
     contents.append({"role": "user", "parts": [{"text": prompt}]})
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{settings.gemini_model}:streamGenerateContent?alt=sse"
     complete_answer = ""

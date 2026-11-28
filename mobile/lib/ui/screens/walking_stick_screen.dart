@@ -22,6 +22,7 @@ class WalkingStickScreen extends ConsumerStatefulWidget {
 
 class _WalkingStickScreenState extends ConsumerState<WalkingStickScreen> {
   Timer? _pollTimer;
+  Timer? _bleStatusTimer;
   Timer? _stickRelayTimer;
   StreamSubscription<LiveEvent>? _stickEvents;
   StreamSubscription<Position>? _phoneLocation;
@@ -39,6 +40,11 @@ class _WalkingStickScreenState extends ConsumerState<WalkingStickScreen> {
   String _personLocationStatus = 'Starting phone GPS…';
   StickBleState _stickBleState = StickBleState.idle;
   List<StickBleDevice> _stickBleDevices = const [];
+  Map<String, dynamic> _directStickTelemetry = const {};
+  DateTime? _lastDirectTelemetryAt;
+  bool? _lastAnnouncedLightOn;
+  bool _cloudOnline = false;
+  bool _cloudSimulated = false;
 
   Map<String, dynamic> _status = const {};
   bool _geofenceDirty = false;
@@ -59,6 +65,9 @@ class _WalkingStickScreenState extends ConsumerState<WalkingStickScreen> {
       if (!mounted) return;
       setState(() => _stickBleState = state);
       if (state == StickBleState.idle && wasConnected) {
+        _lastAnnouncedLightOn = null;
+      }
+      if (state == StickBleState.idle && wasConnected) {
         unawaited(_fetchStatus(silent: true));
       }
     });
@@ -66,9 +75,14 @@ class _WalkingStickScreenState extends ConsumerState<WalkingStickScreen> {
       if (mounted) setState(() => _stickBleDevices = devices);
     });
     _stickBleTelemetrySub = stickBle.telemetry.listen(_onDirectStickTelemetry);
-    unawaited(stickBle.autoConnect());
+    _bleStatusTimer = Timer.periodic(const Duration(seconds: 3), (_) {
+      if (mounted && _stickBleState == StickBleState.connected) {
+        setState(() {});
+      }
+    });
     _stickEvents = ref.read(liveProvider).events.listen((event) {
       if (!mounted || event is! StickChanged) return;
+      _cloudOnline = event.snapshot['online'] == true;
       _onStickSnapshot(event.snapshot);
     });
     _pollTimer = Timer.periodic(const Duration(seconds: 15), (_) {
@@ -83,6 +97,10 @@ class _WalkingStickScreenState extends ConsumerState<WalkingStickScreen> {
     final data =
         (snapshot['data'] as Map?)?.cast<String, dynamic>() ?? const {};
     final serverPrompt = data['voice_prompt'];
+    final deviceCode = (data['guidance'] as String?)?.trim().toLowerCase();
+    final devicePrompt = _promptForDeviceGuidance(deviceCode);
+    if (devicePrompt != null) return devicePrompt;
+    if (deviceCode == 'clear') return null;
     final hasSensorData = const [
       'left_cm',
       'front_cm',
@@ -94,7 +112,7 @@ class _WalkingStickScreenState extends ConsumerState<WalkingStickScreen> {
     if (!hasSensorData &&
         serverPrompt is String &&
         serverPrompt.trim().isNotEmpty) {
-      return serverPrompt.trim();
+      return _shortVoicePrompt(serverPrompt.trim());
     }
     double? cm(String key) {
       final value = data[key];
@@ -118,32 +136,68 @@ class _WalkingStickScreenState extends ConsumerState<WalkingStickScreen> {
     final rightClear = clear('right_cm', 'right_contact');
 
     if (frontBlocked) {
+      final frontNear = contact('front_contact') ||
+          (cm('front_cm') != null && cm('front_cm')! <= 35);
+      if (leftBlocked && rightBlocked) return 'Stop. Turn back.';
+      if (leftBlocked) {
+        return frontNear ? 'Stop. Turn right.' : 'Turn right.';
+      }
+      if (rightBlocked) {
+        return frontNear ? 'Stop. Turn left.' : 'Turn left.';
+      }
       if (leftClear && rightClear) {
         final leftDistance = cm('left_cm')!;
         final rightDistance = cm('right_cm')!;
-        return leftDistance >= rightDistance
-            ? 'Obstacle ahead. Go left.'
-            : 'Obstacle ahead. Go right.';
+        final direction = leftDistance >= rightDistance ? 'left' : 'right';
+        return frontNear ? 'Stop. Turn $direction.' : 'Turn $direction.';
       }
-      if (leftClear) return 'Obstacle ahead. Go left.';
-      if (rightClear) return 'Obstacle ahead. Go right.';
-      return 'Stop. Turn back slowly.';
+      if (leftClear) return frontNear ? 'Stop. Turn left.' : 'Turn left.';
+      if (rightClear) return frontNear ? 'Stop. Turn right.' : 'Turn right.';
+      return 'Stop. Turn back.';
     }
     if (leftBlocked && rightBlocked) {
-      return frontClear
-          ? 'Both sides are blocked. Continue straight carefully.'
-          : 'Stop. Turn back slowly.';
+      return frontClear ? 'Go straight.' : 'Stop. Turn back.';
     }
     if (rightBlocked && !leftBlocked) {
-      return leftClear
-          ? 'Obstacle on your right. Go left.'
-          : 'Stop. Turn back slowly.';
+      return leftClear ? 'Turn left.' : 'Stop. Turn back.';
     }
     if (leftBlocked && !rightBlocked) {
-      return rightClear
-          ? 'Obstacle on your left. Go right.'
-          : 'Stop. Turn back slowly.';
+      return rightClear ? 'Turn right.' : 'Stop. Turn back.';
     }
+    return null;
+  }
+
+  String? _promptForDeviceGuidance(String? code) => switch (code) {
+        'contact_front' => 'Stop. Turn back.',
+        'contact_left' => 'Turn right.',
+        'contact_right' => 'Turn left.',
+        'blocked_all' => 'Stop. Turn back.',
+        'front_near_take_left' => 'Stop. Turn left.',
+        'front_near_take_right' => 'Stop. Turn right.',
+        'front_take_left' => 'Turn left.',
+        'front_take_right' => 'Turn right.',
+        'front_left_take_right' => 'Turn right.',
+        'front_right_take_left' => 'Turn left.',
+        'front_left_near_right' => 'Stop. Turn right.',
+        'front_right_near_left' => 'Stop. Turn left.',
+        'right_take_left' => 'Turn left.',
+        'left_take_right' => 'Turn right.',
+        'narrow_path' => 'Go straight.',
+        _ => null,
+      };
+
+  String? _shortVoicePrompt(String text) {
+    final value = text.toLowerCase();
+    if (value.contains('turn back') || value.contains('return back')) {
+      return 'Stop. Turn back.';
+    }
+    if (RegExp(r'\b(turn|take|go|move)\s+(?:to\s+)?right\b').hasMatch(value)) {
+      return value.contains('stop') ? 'Stop. Turn right.' : 'Turn right.';
+    }
+    if (RegExp(r'\b(turn|take|go|move)\s+(?:to\s+)?left\b').hasMatch(value)) {
+      return value.contains('stop') ? 'Stop. Turn left.' : 'Turn left.';
+    }
+    if (value.contains('stop')) return 'Stop.';
     return null;
   }
 
@@ -160,8 +214,6 @@ class _WalkingStickScreenState extends ConsumerState<WalkingStickScreen> {
     return 'off';
   }
 
-  String? _pendingGuidance;
-  int _matchingGuidanceFrames = 0;
   String? _lastAnnouncedGuidance;
 
   void _onStickSnapshot(Map<String, dynamic> snapshot,
@@ -170,13 +222,21 @@ class _WalkingStickScreenState extends ConsumerState<WalkingStickScreen> {
       _status = snapshot;
       _loading = false;
       _error = null;
-      if (markPaired) _stickPaired = true;
+      if (markPaired) {
+        _stickPaired = true;
+        _cloudOnline = snapshot['online'] == true;
+      }
     });
-    _announceGuidance(snapshot);
+    if (!markPaired || _stickBleState != StickBleState.connected) {
+      _announceGuidance(snapshot);
+    }
   }
 
   void _onDirectStickTelemetry(Map<String, dynamic> telemetry) {
     if (!mounted) return;
+    _directStickTelemetry = Map<String, dynamic>.from(telemetry);
+    _lastDirectTelemetryAt = DateTime.now();
+    _announceLightState(telemetry);
     _queueStickTelemetryRelay(telemetry);
     final currentData = (_status['data'] as Map?)?.cast<String, dynamic>() ??
         const <String, dynamic>{};
@@ -196,7 +256,7 @@ class _WalkingStickScreenState extends ConsumerState<WalkingStickScreen> {
     _pendingStickRelay = Map<String, dynamic>.from(telemetry);
     if (!_stickPaired || _stickRelayInFlight || _stickRelayTimer != null)
       return;
-    _stickRelayTimer = Timer(const Duration(seconds: 1), () {
+    _stickRelayTimer = Timer(const Duration(milliseconds: 250), () {
       _stickRelayTimer = null;
       unawaited(_flushStickTelemetryRelay());
     });
@@ -227,15 +287,28 @@ class _WalkingStickScreenState extends ConsumerState<WalkingStickScreen> {
 
   Future<void> _scanStickBluetooth() async {
     try {
-      await [
+      final permissions = await [
         Permission.bluetoothScan,
         Permission.bluetoothConnect,
-        Permission.locationWhenInUse,
       ].request();
+      if (permissions.values.any((status) => !status.isGranted)) {
+        throw StateError(
+            'Allow Nearby devices permission to find the walking stick.');
+      }
       await ref.read(stickBleProvider).scan();
     } catch (error) {
       if (mounted)
         showSnack(context, 'Walking-stick Bluetooth scan failed: $error',
+            error: true);
+    }
+  }
+
+  Future<void> _stopStickBluetoothScan() async {
+    try {
+      await ref.read(stickBleProvider).stopScan();
+    } catch (error) {
+      if (mounted)
+        showSnack(context, 'Could not stop Bluetooth scan: $error',
             error: true);
     }
   }
@@ -246,9 +319,13 @@ class _WalkingStickScreenState extends ConsumerState<WalkingStickScreen> {
       if (mounted)
         showSnack(context, 'Walking stick connected over Bluetooth.');
     } catch (error) {
-      if (mounted)
-        showSnack(context, 'Walking-stick Bluetooth connection failed: $error',
-            error: true);
+      if (mounted) {
+        final detail = error.toString().toLowerCase();
+        final message = detail.contains('133') || detail.contains('timeout')
+            ? 'Connection timed out. Keep the stick powered on and try again.'
+            : 'Could not connect. Move closer to the stick and try again.';
+        showSnack(context, message, error: true);
+      }
     }
   }
 
@@ -272,26 +349,31 @@ class _WalkingStickScreenState extends ConsumerState<WalkingStickScreen> {
   void _announceGuidance(Map<String, dynamic> snapshot) {
     final prompt = _directionPrompt(snapshot);
     if (prompt == null) {
-      _pendingGuidance = null;
-      _matchingGuidanceFrames = 0;
       _lastAnnouncedGuidance = null;
       return;
     }
-    if (_pendingGuidance == prompt) {
-      _matchingGuidanceFrames++;
-    } else {
-      _pendingGuidance = prompt;
-      _matchingGuidanceFrames = 1;
-    }
-    if (_matchingGuidanceFrames >= 2 && _lastAnnouncedGuidance != prompt) {
-      _lastAnnouncedGuidance = prompt;
-      unawaited(MedicationReminderService.speakPrompt(prompt));
-    }
+    if (_lastAnnouncedGuidance == prompt) return;
+    _lastAnnouncedGuidance = prompt;
+    unawaited(MedicationReminderService.speakPrompt(
+      prompt,
+      channel: 'stick_guidance',
+    ));
+  }
+
+  void _announceLightState(Map<String, dynamic> telemetry) {
+    final isOn = telemetry['light_on'];
+    if (isOn is! bool || _lastAnnouncedLightOn == isOn) return;
+    _lastAnnouncedLightOn = isOn;
+    unawaited(MedicationReminderService.speakPrompt(
+      isOn ? 'Light on.' : 'No light.',
+      channel: 'stick_light',
+    ));
   }
 
   @override
   void dispose() {
     _pollTimer?.cancel();
+    _bleStatusTimer?.cancel();
     _stickRelayTimer?.cancel();
     _stickEvents?.cancel();
     _stickBleStateSub?.cancel();
@@ -415,9 +497,13 @@ class _WalkingStickScreenState extends ConsumerState<WalkingStickScreen> {
           (res['geofence'] as Map?)?.cast<String, dynamic>() ?? const {};
       setState(() {
         _status = res;
+        _cloudOnline = res['online'] == true;
         _loading = false;
         _error = null;
         _stickPaired = true;
+        final cloudData =
+            (res['data'] as Map?)?.cast<String, dynamic>() ?? const {};
+        _cloudSimulated = cloudData['tracking_mode'] == 'simulated';
         if (!_geofenceDirty && geo.isNotEmpty) {
           _geofenceEnabled = geo['enabled'] == true;
           _radiusM = ((geo['radius_m'] as num?)?.toDouble() ?? 250.0)
@@ -429,7 +515,9 @@ class _WalkingStickScreenState extends ConsumerState<WalkingStickScreen> {
               : 'Home Safety Zone';
         }
       });
-      _announceGuidance(res);
+      if (_stickBleState != StickBleState.connected) {
+        _announceGuidance(res);
+      }
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -635,13 +723,22 @@ class _WalkingStickScreenState extends ConsumerState<WalkingStickScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final online = _status['online'] == true;
     final stickBluetoothConnected = _stickBleState == StickBleState.connected;
+    final stickBluetoothLive = stickBluetoothConnected &&
+        _lastDirectTelemetryAt != null &&
+        DateTime.now().difference(_lastDirectTelemetryAt!) <
+            const Duration(seconds: 6);
     final stickBluetoothBusy = _stickBleState == StickBleState.scanning ||
         _stickBleState == StickBleState.connecting;
+    final online = _cloudOnline;
     final deviceId =
         (_status['device_id'] as String?) ?? 'esp32_walking_stick_01';
-    final data = (_status['data'] as Map?)?.cast<String, dynamic>() ?? const {};
+    final cloudData =
+        (_status['data'] as Map?)?.cast<String, dynamic>() ?? const {};
+    final data = {
+      ...cloudData,
+      if (stickBluetoothConnected) ..._directStickTelemetry,
+    };
 
     final leftCm = (data['left_cm'] as num?)?.toDouble() ?? -2.0;
     final frontCm = (data['front_cm'] as num?)?.toDouble() ?? -2.0;
@@ -665,7 +762,7 @@ class _WalkingStickScreenState extends ConsumerState<WalkingStickScreen> {
         (trackingMode == 'simulated'
             ? 'Simulated location'
             : 'GPS fix unavailable');
-    final simulated = trackingMode == 'simulated';
+    final simulated = _cloudSimulated || trackingMode == 'simulated';
     final geofenceStatus = (data['geofence_status'] as String?) ?? 'disabled';
     final demoLat = _centerLat ?? 12.9716;
     final demoLng = _centerLng ?? 77.5946;
@@ -832,8 +929,8 @@ class _WalkingStickScreenState extends ConsumerState<WalkingStickScreen> {
                           simulated
                               ? 'SIMULATED'
                               : online
-                                  ? 'ONLINE'
-                                  : 'OFFLINE',
+                                  ? 'CLOUD LIVE'
+                                  : 'CLOUD OFFLINE',
                           style: TextStyle(
                             color: simulated
                                 ? Palette.blue
@@ -867,7 +964,7 @@ class _WalkingStickScreenState extends ConsumerState<WalkingStickScreen> {
                             children: [
                               Text(
                                 hasLocation
-                                    ? '$address (${lat?.toStringAsFixed(5)}, ${lng?.toStringAsFixed(5)})'
+                                    ? '$address (${lat.toStringAsFixed(5)}, ${lng.toStringAsFixed(5)})'
                                     : 'Phone GPS fix unavailable',
                                 style: const TextStyle(
                                   color: Palette.text,
@@ -910,20 +1007,30 @@ class _WalkingStickScreenState extends ConsumerState<WalkingStickScreen> {
               action: Container(
                 padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
                 decoration: BoxDecoration(
-                  color: (stickBluetoothConnected
+                  color: (stickBluetoothLive
                           ? Palette.green
-                          : Palette.textDim)
+                          : stickBluetoothConnected || stickBluetoothBusy
+                              ? Palette.amber
+                              : Palette.textDim)
                       .withValues(alpha: 0.14),
                   borderRadius: BorderRadius.circular(999),
                 ),
                 child: Text(
                   stickBluetoothConnected
-                      ? 'CONNECTED'
-                      : 'BLE ${_stickBleState.name.toUpperCase()}',
+                      ? stickBluetoothLive
+                          ? 'BLE LIVE'
+                          : 'BLE CONNECTED • WAITING FOR DATA'
+                      : switch (_stickBleState) {
+                          StickBleState.scanning => 'SCANNING',
+                          StickBleState.connecting => 'CONNECTING',
+                          _ => 'NOT CONNECTED',
+                        },
                   style: TextStyle(
-                    color: stickBluetoothConnected
+                    color: stickBluetoothLive
                         ? Palette.green
-                        : Palette.textDim,
+                        : stickBluetoothConnected || stickBluetoothBusy
+                            ? Palette.amber
+                            : Palette.textDim,
                     fontSize: 10,
                     fontWeight: FontWeight.w800,
                   ),
@@ -943,7 +1050,9 @@ class _WalkingStickScreenState extends ConsumerState<WalkingStickScreen> {
                       Expanded(
                         child: Text(
                           stickBluetoothConnected
-                              ? 'Live readings from ${ref.read(stickBleProvider).connectedName ?? 'Jeevan-Stick'}'
+                              ? stickBluetoothLive
+                                  ? 'Live Bluetooth readings from ${ref.read(stickBleProvider).connectedName ?? 'Jeevan-Stick'}'
+                                  : 'Bluetooth link is up; waiting for the next sensor update.'
                               : stickBluetoothBusy
                                   ? 'Searching or connecting to Jeevan-Stick…'
                                   : 'Pair the stick directly for fast live readings.',
@@ -955,12 +1064,19 @@ class _WalkingStickScreenState extends ConsumerState<WalkingStickScreen> {
                         ),
                       ),
                       OutlinedButton.icon(
-                        onPressed: stickBluetoothBusy || stickBluetoothConnected
-                            ? null
-                            : _scanStickBluetooth,
-                        icon: const Icon(Icons.search_rounded, size: 16),
+                        onPressed: _stickBleState == StickBleState.scanning
+                            ? _stopStickBluetoothScan
+                            : stickBluetoothBusy || stickBluetoothConnected
+                                ? null
+                                : _scanStickBluetooth,
+                        icon: Icon(
+                          _stickBleState == StickBleState.scanning
+                              ? Icons.stop_rounded
+                              : Icons.search_rounded,
+                          size: 16,
+                        ),
                         label: Text(_stickBleState == StickBleState.scanning
-                            ? 'Scanning…'
+                            ? 'Stop'
                             : 'Scan'),
                       ),
                     ],
@@ -986,23 +1102,82 @@ class _WalkingStickScreenState extends ConsumerState<WalkingStickScreen> {
                   ] else if (_stickBleDevices.isNotEmpty) ...[
                     const Divider(height: 18),
                     for (final device in _stickBleDevices)
-                      ListTile(
-                        contentPadding: EdgeInsets.zero,
-                        leading: const Icon(Icons.elderly_rounded,
-                            color: Palette.teal),
-                        title: Text(device.name),
-                        subtitle: Text('${device.id} • ${device.rssi} dBm'),
-                        trailing: FilledButton.tonal(
-                          onPressed: stickBluetoothBusy
-                              ? null
-                              : () => _connectStickBluetooth(device.id),
-                          child: const Text('Connect'),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 5),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 10, vertical: 9),
+                          decoration: BoxDecoration(
+                            color: Palette.surfaceHi,
+                            borderRadius: BorderRadius.circular(14),
+                            border: Border.all(color: Palette.outline),
+                          ),
+                          child: Row(
+                            children: [
+                              const Icon(Icons.elderly_rounded,
+                                  color: Palette.teal, size: 22),
+                              const SizedBox(width: 9),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Text(
+                                      device.name,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                        color: Palette.text,
+                                        fontSize: 13,
+                                        fontWeight: FontWeight.w700,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 2),
+                                    Text(
+                                      '${device.id} • ${device.rssi} dBm',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                        color: Palette.textDim,
+                                        fontSize: 10,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              SizedBox(
+                                width: 86,
+                                height: 40,
+                                child: FilledButton.tonal(
+                                  style: FilledButton.styleFrom(
+                                    fixedSize: const Size(86, 40),
+                                    minimumSize: const Size(86, 40),
+                                    maximumSize: const Size(86, 40),
+                                    padding: EdgeInsets.zero,
+                                    backgroundColor:
+                                        Palette.teal.withValues(alpha: 0.14),
+                                    foregroundColor: Palette.teal,
+                                    textStyle: const TextStyle(
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.w700),
+                                  ),
+                                  onPressed: stickBluetoothBusy
+                                      ? null
+                                      : () => _connectStickBluetooth(device.id),
+                                  child: const Text('Connect',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis),
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
                       ),
                   ] else if (!stickBluetoothBusy) ...[
                     const SizedBox(height: 8),
                     const Text(
-                      'Power on the stick ESP32 and tap Scan. The VitaWatch remains on its own Bluetooth connection.',
+                      'No walking stick found. Keep the stick powered on and tap Scan again. The VitaWatch stays on its separate Bluetooth connection.',
                       style: TextStyle(color: Palette.textDim, fontSize: 11),
                     ),
                   ],
@@ -1014,25 +1189,46 @@ class _WalkingStickScreenState extends ConsumerState<WalkingStickScreen> {
               const SizedBox(height: 12),
               GlassCard(
                 padding: const EdgeInsets.all(14),
-                color: Palette.red.withValues(alpha: 0.10),
-                borderColor: Palette.red.withValues(alpha: 0.45),
+                color: (_stickPaired ? Palette.red : Palette.teal)
+                    .withValues(alpha: 0.08),
+                borderColor: (_stickPaired ? Palette.red : Palette.teal)
+                    .withValues(alpha: 0.3),
                 child: Row(
                   children: [
                     const Icon(Icons.error_outline_rounded,
-                        color: Palette.red, size: 20),
+                        color: Palette.teal, size: 20),
                     const SizedBox(width: 10),
                     Expanded(
                       child: Text(
-                        _error!,
+                        _stickPaired
+                            ? _error!
+                            : 'Bluetooth works locally. Link your account to enable phone location and cloud history.',
+                        maxLines: 3,
+                        overflow: TextOverflow.ellipsis,
                         style:
-                            const TextStyle(color: Palette.text, fontSize: 13),
+                            const TextStyle(color: Palette.text, fontSize: 12),
                       ),
                     ),
                     if (!_stickPaired) ...[
                       const SizedBox(width: 8),
-                      FilledButton(
-                        onPressed: _pairingStick ? null : _pairStick,
-                        child: Text(_pairingStick ? 'Pairing…' : 'Pair stick'),
+                      SizedBox(
+                        width: 98,
+                        height: 42,
+                        child: OutlinedButton(
+                          style: OutlinedButton.styleFrom(
+                            fixedSize: const Size(98, 42),
+                            minimumSize: const Size(98, 42),
+                            maximumSize: const Size(98, 42),
+                            padding: EdgeInsets.zero,
+                            foregroundColor: Palette.teal,
+                            side: const BorderSide(color: Palette.teal),
+                            textStyle: const TextStyle(
+                                fontSize: 11, fontWeight: FontWeight.w700),
+                          ),
+                          onPressed: _pairingStick ? null : _pairStick,
+                          child: Text(_pairingStick ? 'Linking…' : 'Link stick',
+                              maxLines: 1, overflow: TextOverflow.ellipsis),
+                        ),
                       ),
                     ],
                   ],
@@ -1301,7 +1497,7 @@ class _WalkingStickScreenState extends ConsumerState<WalkingStickScreen> {
                                   ? 'NO DATA'
                                   : lightOn
                                       ? 'LIGHT ON'
-                                      : 'LIGHT OFF',
+                                      : 'NO LIGHT',
                               style: TextStyle(
                                 color: ldrRaw == null
                                     ? Palette.textDim

@@ -70,11 +70,14 @@ class _HistoryScreenState extends ConsumerState<HistoryScreen> {
     setState(() => _aiReportBusy = true);
     try {
       final res = await ref.read(apiProvider).vitalsReport(
+            // ignore: null_check_on_nullable_value_expression
             hr: latest!.heartRate!,
-            spo2: latest!.spo2!,
+            // ignore: null_check_on_nullable_value_expression
+            spo2: latest.spo2!,
             sys: 122,
             dia: 78,
-            temp: latest!.temperature!,
+            // ignore: null_check_on_nullable_value_expression
+            temp: latest.temperature!,
           );
       if (mounted) setState(() => _aiVitalsReport = res);
     } catch (e) {

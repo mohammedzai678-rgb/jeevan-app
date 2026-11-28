@@ -34,9 +34,11 @@ def dispatch_sos(
     notes: str = "",
     extra_location: Optional[dict[str, Any]] = None,
     profile: Optional[dict[str, Any]] = None,
+    event_id: Optional[str] = None,
+    room_id: Optional[str] = None,
 ) -> dict[str, Any]:
-    event_id = str(uuid.uuid4())
-    room_id = room_id_for(event_id)
+    event_id = event_id or str(uuid.uuid4())
+    room_id = room_id or room_id_for(event_id)
     now = datetime.now(timezone.utc).isoformat()
     location = {"gps_fix": bool(gps_fix and lat is not None and lng is not None), "source": source, **(extra_location or {})}
     if lat is not None and lng is not None:

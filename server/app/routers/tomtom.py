@@ -61,7 +61,10 @@ def haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
 
 
 def _is_care_facility(item: dict[str, Any]) -> bool:
-    text = f"{item.get('name', '')} {item.get('type', '')}".lower()
+    name = str(item.get("name") or "").strip()
+    if not name:
+        return False
+    text = f"{name} {item.get('type', '')}".lower()
     if any(b in text for b in BLOCKED_TERMS):
         return False
     return any(c in text for c in CARE_TERMS)
@@ -119,7 +122,9 @@ async def _fetch_tomtom_facilities(client: httpx.AsyncClient, key: str, lat: flo
                 continue
             poi = r.get("poi") or {}
             cats = poi.get("categories") or []
-            name = (poi.get("name") or (r.get("address") or {}).get("freeformAddress") or "Medical facility").strip()
+            name = str(poi.get("name") or "").strip()
+            if not name:
+                continue
             ftype = str(cats[0] if cats else "hospital").replace("_", " ")
             parsed.append(
                 {
@@ -162,7 +167,9 @@ async def _fetch_osm_facilities(client: httpx.AsyncClient, lat: float, lon: floa
                 if not isinstance(elat, (int, float)) or not isinstance(elon, (int, float)):
                     continue
                 tags = el.get("tags") or {}
-                name = (tags.get("name") or tags.get("name:en") or tags.get("operator") or "Medical facility").strip()
+                name = str(tags.get("name") or tags.get("name:en") or tags.get("operator") or "").strip()
+                if not name:
+                    continue
                 parsed.append(
                     {
                         "id": f"osm-{el.get('type', 'n')}-{el.get('id', 0)}",

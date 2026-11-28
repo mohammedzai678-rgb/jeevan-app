@@ -18,6 +18,7 @@ from ..security import require_device
 router = APIRouter(prefix="/api/stick", tags=["stick"])
 STICK_DEVICE_ID = "esp32_walking_stick_01"
 OBSTACLE_WARNING_CM = 80.0
+OBSTACLE_NEAR_CM = 35.0
 
 
 def _haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -155,9 +156,27 @@ def _apply_obstacle_guidance(telemetry: dict[str, Any]) -> None:
     right_clear = right is not None and right > OBSTACLE_WARNING_CM and not telemetry.get("right_contact")
 
     if front_blocked:
-        if left_clear and right_clear:
+        front_near = telemetry.get("front_contact") is True or (front is not None and front <= OBSTACLE_NEAR_CM)
+        if left_blocked and right_blocked:
+            direction, prompt = "stop", "Stop. Turn back slowly."
+        elif left_blocked:
+            direction = "right"
+            prompt = (
+                "Stop. Obstacle close ahead and on your left. Move right."
+                if front_near else "Obstacle ahead and on your left. Go right."
+            )
+        elif right_blocked:
+            direction = "left"
+            prompt = (
+                "Stop. Obstacle close ahead and on your right. Move left."
+                if front_near else "Obstacle ahead and on your right. Go left."
+            )
+        elif left_clear and right_clear:
             direction = "left" if left >= right else "right"
-            prompt = f"Obstacle ahead. Go {direction}."
+            prompt = (
+                f"Stop. Obstacle very close ahead. Take {direction}."
+                if front_near else f"Obstacle ahead. Go {direction}."
+            )
         elif left_clear:
             direction, prompt = "left", "Obstacle ahead. Go left."
         elif right_clear:

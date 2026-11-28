@@ -12,11 +12,11 @@ The ESP32 connects to the JeevanCare phone app over Bluetooth Low Energy. The ph
 | DHT11 fallback | GPIO 4 |
 | OLED | I2C `0x3C` (or `0x3D`) |
 | DS3231 RTC | I2C `0x68`; time is synchronized from the phone over BLE |
-| SOS button | Active low, GPIO 27; hold for 1.5 seconds |
+| SOS button | Active low, GPIO 27; one debounced press triggers SOS |
 | Medicine button | Active low, GPIO 21; clears a reminder |
 | Reminder/test LED | GPIO 22 |
 
-The watch has an indicator LED but no buzzer or speaker. Medication and SOS sounds come from the phone's notifications.
+The watch has an indicator LED but no buzzer or speaker. Medication and SOS sounds come from the phone's notifications. The watch sends one SOS event for each single press; keep the button wired between GPIO 27 and GND.
 
 ## Build
 

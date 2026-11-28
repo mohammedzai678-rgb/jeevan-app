@@ -167,6 +167,8 @@ class SosBody(BaseModel):
     conditions: Optional[list[str]] = None
     medications: Optional[list[str]] = None
     contacts: Optional[list[dict[str, Any]]] = None
+    event_id: Optional[str] = Field(default=None, min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+    room_id: Optional[str] = Field(default=None, min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
 
 
 class SosLocationBody(BaseModel):
@@ -202,6 +204,8 @@ async def trigger_sos(body: SosBody, request: Request, user: User = Depends(curr
         vitals=vitals,
         notes=body.notes,
         profile=body.model_dump(exclude_none=True),
+        event_id=body.event_id,
+        room_id=body.room_id,
     )
     return {"status": "success", "event_id": event["event_id"], "room_id": event["room_id"]}
 

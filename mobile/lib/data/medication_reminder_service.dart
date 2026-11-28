@@ -211,11 +211,19 @@ class MedicationReminderService {
     await speakPrompt('Take your medicine. $medication.');
   }
 
-  static Future<void> speakPrompt(String text, {bool urgent = false}) async {
+  static Future<void> speakPrompt(
+    String text, {
+    bool urgent = false,
+    String? channel,
+  }) async {
     try {
       await _deviceChannel.invokeMethod<void>(
         'speakPrompt',
-        {'text': text, 'urgent': urgent},
+        {
+          'text': text,
+          'urgent': urgent,
+          if (channel != null) 'channel': channel,
+        },
       );
     } catch (_) {
       await SystemSound.play(SystemSoundType.alert);

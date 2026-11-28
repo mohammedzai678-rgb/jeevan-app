@@ -340,7 +340,7 @@ class CareFacility {
 
   factory CareFacility.fromJson(Map<String, dynamic> j) => CareFacility(
         id: '${j['id'] ?? ''}',
-        name: '${j['name'] ?? 'Medical Facility'}',
+        name: '${j['name'] ?? ''}',
         lat: _dbl(j['lat']) ?? 0.0,
         lon: _dbl(j['lon']) ?? 0.0,
         type: '${j['type'] ?? 'hospital'}',

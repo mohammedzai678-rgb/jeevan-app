@@ -5,6 +5,7 @@ import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.os.Build
 import android.media.ToneGenerator
@@ -129,6 +130,7 @@ internal object VoicePromptPlayer {
     private data class Request(
         val id: String,
         val text: String,
+        val channel: String?,
         val onFinished: () -> Unit,
         val onFailure: () -> Unit,
         var timeout: Runnable? = null,
@@ -136,7 +138,15 @@ internal object VoicePromptPlayer {
 
     private val handler = Handler(Looper.getMainLooper())
     private val queue = ArrayDeque<Request>()
+    private val speechAttributes = AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE)
+        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+        .build()
+    private val focusChangeListener = AudioManager.OnAudioFocusChangeListener { }
     private var engine: TextToSpeech? = null
+    private var appContext: Context? = null
+    private var audioManager: AudioManager? = null
+    private var audioFocusRequest: AudioFocusRequest? = null
     private var ready = false
     private var speaking: Request? = null
     private var nextId = 1L
@@ -145,10 +155,17 @@ internal object VoicePromptPlayer {
         context: Context,
         phrase: String,
         urgent: Boolean = false,
+        channel: String? = null,
         onFinished: () -> Unit = {},
         onFailure: () -> Unit = {},
     ) {
-        val request = Request("jeevan-voice-${nextId++}", phrase, onFinished, onFailure)
+        val request = Request(
+            "jeevan-voice-${nextId++}",
+            phrase,
+            channel,
+            onFinished,
+            onFailure,
+        )
         if (urgent) {
             val interrupted = speaking
             if (interrupted != null) {
@@ -159,7 +176,16 @@ internal object VoicePromptPlayer {
             }
             queue.addFirst(request)
         } else {
-            queue.addLast(request)
+            if (channel != null) {
+                queue.removeAll { it.channel == channel }
+                if (channel == "stick_guidance") {
+                    queue.addFirst(request)
+                } else {
+                    queue.addLast(request)
+                }
+            } else {
+                queue.addLast(request)
+            }
         }
         ensureEngine(context.applicationContext)
         flushQueue()
@@ -167,6 +193,7 @@ internal object VoicePromptPlayer {
 
     private fun ensureEngine(context: Context) {
         if (engine != null) return
+        appContext = context.applicationContext
         engine = TextToSpeech(context) { status ->
             handler.post {
                 val tts = engine
@@ -186,13 +213,8 @@ internal object VoicePromptPlayer {
                 } else {
                     Locale.getDefault()
                 }
-                tts.setSpeechRate(0.92f)
-                tts.setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_ALARM)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                        .build(),
-                )
+                tts.setSpeechRate(1.1f)
+                tts.setAudioAttributes(speechAttributes)
                 tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) = Unit
                     override fun onDone(utteranceId: String?) {
@@ -218,6 +240,7 @@ internal object VoicePromptPlayer {
     private fun flushQueue() {
         if (!ready || speaking != null || queue.isEmpty()) return
         val tts = engine ?: return
+        requestAudioFocus()
         val request = queue.removeFirst()
         speaking = request
         val params = Bundle().apply {
@@ -241,6 +264,30 @@ internal object VoicePromptPlayer {
         }
         request.onFinished()
         flushQueue()
+        if (speaking == null && queue.isEmpty()) {
+            abandonAudioFocus()
+        }
+    }
+
+    private fun requestAudioFocus() {
+        if (audioFocusRequest != null) return
+        val context = appContext ?: return
+        val manager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        audioManager = manager
+        val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+            .setAudioAttributes(speechAttributes)
+            .setWillPauseWhenDucked(false)
+            .setOnAudioFocusChangeListener(focusChangeListener, handler)
+            .build()
+        audioFocusRequest = request
+        manager.requestAudioFocus(request)
+    }
+
+    private fun abandonAudioFocus() {
+        val manager = audioManager ?: return
+        val request = audioFocusRequest ?: return
+        manager.abandonAudioFocusRequest(request)
+        audioFocusRequest = null
     }
 
     fun fallbackTone(context: Context) {

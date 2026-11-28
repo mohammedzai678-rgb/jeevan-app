@@ -7,12 +7,12 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:url_launcher/url_launcher.dart';
 
-import '../../core/config.dart';
 import '../../core/theme.dart';
 import '../../state/providers.dart';
 import '../widgets/common.dart';
 import '../widgets/map_gesture_layer.dart';
 import '../widgets/map_tile_image.dart';
+import 'jeevan_routes_screens.dart' show EmergencyServicesRouteScreen;
 
 /// Community, Disaster Response, Blood Bank, Verified NGOs, ABDM/ABHA ID & Emergency Medical QR Profile.
 class CommunityDisasterScreen extends ConsumerStatefulWidget {
@@ -38,10 +38,10 @@ class _CommunityDisasterScreenState
   ];
 
   // ── 1. Disaster & Weather Radar state ───────────────────────────────────────
-  double _lat = 12.9716;
-  double _lng = 77.5946;
-  double _mapCenterLat = 12.9716;
-  double _mapCenterLng = 77.5946;
+  double? _lat;
+  double? _lng;
+  double? _mapCenterLat;
+  double? _mapCenterLng;
   bool _mapWasMoved = false;
   int _mapZoom = 11;
   bool _loadingDisaster = false;
@@ -49,26 +49,7 @@ class _CommunityDisasterScreenState
   Map<String, dynamic>? _riskData;
   Map<String, dynamic>? _radarData;
 
-  // ── 2. Blood Bank state ─────────────────────────────────────────────────────
-  static const _bloodGroups = <String>[
-    'All',
-    'Not specified',
-    'O+',
-    'O-',
-    'A+',
-    'A-',
-    'B+',
-    'B-',
-    'AB+',
-    'AB-'
-  ];
-  String _selectedBloodGroup = 'All';
-  final _citySearchCtrl = TextEditingController();
-  bool _loadingDonors = false;
-  String? _donorsError;
-  List<Map<String, dynamic>> _donors = const [];
-
-  // ── 3. Verified NGOs state ──────────────────────────────────────────────────
+  // ── 2. Verified NGOs state ──────────────────────────────────────────────────
   static const _ngoCategories = <(String, String)>[
     ('all', 'All'),
     ('disaster-relief', 'Disaster Relief'),
@@ -82,16 +63,10 @@ class _CommunityDisasterScreenState
   String? _ngosError;
   List<Map<String, dynamic>> _ngos = const [];
 
-  // ── 4. ABHA Health ID (ABDM) state ──────────────────────────────────────────
-  final _aadhaarCtrl = TextEditingController();
-  final _otpCtrl = TextEditingController();
-  bool _generatingOtp = false;
-  bool _verifyingOtp = false;
-  String? _txnId;
-  String? _otpHintMessage;
+  // ── 3. ABHA Health ID (ABDM) state ──────────────────────────────────────────
   String? _abhaNumber;
 
-  // ── 5. Emergency Medical ID & QR Profile state ──────────────────────────────
+  // ── 4. Emergency Medical ID & QR Profile state ──────────────────────────────
   bool _loadingSummary = false;
   bool _savingSummary = false;
   String _uid = '';
@@ -112,9 +87,6 @@ class _CommunityDisasterScreenState
 
   @override
   void dispose() {
-    _citySearchCtrl.dispose();
-    _aadhaarCtrl.dispose();
-    _otpCtrl.dispose();
     _nameCtrl.dispose();
     _dobCtrl.dispose();
     _allergiesCtrl.dispose();
@@ -126,7 +98,6 @@ class _CommunityDisasterScreenState
   Future<void> _loadAllInitial() async {
     await Future.wait([
       _loadDisasterAndWeather(tryGps: true),
-      _loadBloodDonors(),
       _loadNgos(),
       _loadEmergencySummary(),
     ]);
@@ -142,42 +113,41 @@ class _CommunityDisasterScreenState
       _disasterError = null;
     });
 
-    if (tryGps) {
-      try {
-        var perm = await Geolocator.checkPermission();
-        if (perm == LocationPermission.denied) {
-          perm = await Geolocator.requestPermission();
-        }
-        if (perm == LocationPermission.always ||
-            perm == LocationPermission.whileInUse) {
-          final last = await Geolocator.getLastKnownPosition();
-          if (last != null) {
-            _lat = last.latitude;
-            _lng = last.longitude;
-          }
-          final pos = await Geolocator.getCurrentPosition(
-            locationSettings: const LocationSettings(
-              accuracy: LocationAccuracy.medium,
-              timeLimit: Duration(seconds: 4),
-            ),
-          );
-          _lat = pos.latitude;
-          _lng = pos.longitude;
-        }
-      } catch (_) {
-        // Keep fallback coordinates
-      }
-    }
-    if (!_mapWasMoved) {
-      _mapCenterLat = _lat;
-      _mapCenterLng = _lng;
-    }
-
     try {
+      if (tryGps || _lat == null || _lng == null) {
+        if (!await Geolocator.isLocationServiceEnabled()) {
+          throw StateError('Turn on location services to load local weather.');
+        }
+        var permission = await Geolocator.checkPermission();
+        if (permission == LocationPermission.denied) {
+          permission = await Geolocator.requestPermission();
+        }
+        if (permission == LocationPermission.denied ||
+            permission == LocationPermission.deniedForever) {
+          throw StateError('Allow location access to load local weather.');
+        }
+        final position = await Geolocator.getCurrentPosition(
+          locationSettings: const LocationSettings(
+            accuracy: LocationAccuracy.medium,
+            timeLimit: Duration(seconds: 12),
+          ),
+        );
+        _lat = position.latitude;
+        _lng = position.longitude;
+      }
+      final lat = _lat;
+      final lng = _lng;
+      if (lat == null || lng == null) {
+        throw StateError('Current location is unavailable.');
+      }
+      if (!_mapWasMoved) {
+        _mapCenterLat = lat;
+        _mapCenterLng = lng;
+      }
       final api = ref.read(apiProvider);
       final results = await Future.wait([
-        api.disasterRiskScore(lat: _lat, lng: _lng),
-        api.weatherRadar(lat: _lat, lon: _lng),
+        api.disasterRiskScore(lat: lat, lng: lng),
+        api.weatherRadar(lat: lat, lon: lng),
       ]);
       if (!mounted) return;
       setState(() {
@@ -189,6 +159,8 @@ class _CommunityDisasterScreenState
       if (!mounted) return;
       setState(() {
         _disasterError = e.toString();
+        _riskData = null;
+        _radarData = null;
         _loadingDisaster = false;
       });
     }

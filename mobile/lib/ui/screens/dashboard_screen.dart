@@ -25,7 +25,6 @@ class DashboardScreen extends ConsumerStatefulWidget {
 class _DashboardScreenState extends ConsumerState<DashboardScreen> {
   int _docCount = 0;
   int _alertCount = 0;
-  bool _loadingCounts = false;
 
   @override
   void initState() {
@@ -36,7 +35,6 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
   Future<void> _fetchLiveCounts() async {
     final userId = ref.read(authProvider).session?.userId ?? '';
     if (userId.isEmpty) return;
-    setState(() => _loadingCounts = true);
     try {
       final api = ref.read(apiProvider);
       final docsFuture = api
@@ -49,11 +47,10 @@ class _DashboardScreenState extends ConsumerState<DashboardScreen> {
         setState(() {
           _docCount = results[0].length;
           _alertCount = results[1].length;
-          _loadingCounts = false;
         });
       }
     } catch (_) {
-      if (mounted) setState(() => _loadingCounts = false);
+      // counts remain at previous value on error
     }
   }
 

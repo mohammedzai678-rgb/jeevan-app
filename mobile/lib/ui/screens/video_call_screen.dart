@@ -5,10 +5,10 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:permission_handler/permission_handler.dart';
-import 'package:url_launcher/url_launcher.dart';
 
 import '../../core/config.dart';
 import '../../core/theme.dart';
+import '../../data/api_client.dart' show friendlyError;
 import '../../data/models.dart';
 import '../../state/providers.dart';
 import '../widgets/common.dart';
@@ -32,18 +32,33 @@ class VideoCallScreen extends ConsumerStatefulWidget {
 
 class _VideoCallScreenState extends ConsumerState<VideoCallScreen>
     with SingleTickerProviderStateMixin {
+  /// Agora's engine is a process-wide singleton. A new call must wait for the
+  /// previous one to finish releasing it, otherwise the native layer can crash.
+  static Future<void> _pendingRelease = Future<void>.value();
+
   RtcSession? _session;
   String? _error;
   bool _loading = true;
   RtcEngine? _engine;
+  RtcEngineEventHandler? _handler;
+
+  /// True only after initialize + enableVideo + startPreview have all finished.
+  /// Video views are never built before this, which prevents native crashes
+  /// when the screen rebuilds (e.g. on every vitals update) mid-initialisation.
+  bool _engineReady = false;
+  bool _joining = false;
+  bool _ending = false;
   bool _localJoined = false;
-  int? _localUid;
   int? _remoteUid;
+  bool _remoteVideoOn = true;
   String _connectionStatus = 'Preparing call';
   String? _rtcError;
+  Timer? _joinWatchdog;
+  bool _renewingToken = false;
 
   bool _micMuted = false;
   bool _camOff = false;
+  bool _cameraDenied = false;
   bool _speakerOn = true;
   bool _frontCamera = true;
 
@@ -68,44 +83,86 @@ class _VideoCallScreenState extends ConsumerState<VideoCallScreen>
   @override
   void dispose() {
     _timer?.cancel();
+    _joinWatchdog?.cancel();
     _pulse.dispose();
-    unawaited(_leaveAgora());
+    // Release the engine asynchronously, after a short grace period so the
+    // native video renderers are gone before the engine is freed.
+    unawaited(_teardownEngine(delay: const Duration(milliseconds: 350)));
     super.dispose();
   }
 
-  Future<void> _joinChannel() async {
-    setState(() {
+  void _safeSetState(VoidCallback fn) {
+    if (mounted) setState(fn);
+  }
+
+  Future<void> _joinChannel({bool retryNotReady = true}) async {
+    if (_joining || _ending) return;
+    _joining = true;
+    _joinWatchdog?.cancel();
+    _safeSetState(() {
       _loading = true;
       _error = null;
+      _rtcError = null;
+      _localJoined = false;
+      _remoteUid = null;
+      _elapsed = Duration.zero;
+      _connectionStatus = 'Preparing call';
     });
     try {
-      final session = await ref
-          .read(apiProvider)
-          .createRtcChannel(widget.channelId)
-          .timeout(const Duration(seconds: 8));
+      // Remove any previous engine (Retry path) before building a new one.
+      await _teardownEngine();
       if (!mounted) return;
-      setState(() {
+
+      final session =
+          await ref.read(apiProvider).createRtcChannel(widget.channelId);
+      if (!mounted) return;
+      if (session.appId.isEmpty || session.token.isEmpty) {
+        throw StateError(
+            'The video service returned an incomplete call token. Please retry.');
+      }
+      _safeSetState(() {
         _session = session;
-        _loading = false;
-        _connectionStatus = 'Connecting to Agora';
+        _connectionStatus = 'Connecting to call';
       });
       await _connectAgora(session);
     } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _error = e.toString();
+      final engineNotReady = e.toString().contains('AgoraRtcException(-3,');
+      if (engineNotReady && retryNotReady && mounted) {
+        _safeSetState(() {
+          _connectionStatus = 'Restarting the video service';
+          _error = null;
+        });
+        await _teardownEngine();
+        await Future<void>.delayed(const Duration(milliseconds: 400));
+        _joining = false;
+        await _joinChannel(retryNotReady: false);
+        return;
+      }
+      await _teardownEngine();
+      _safeSetState(() {
+        _error = engineNotReady
+            ? 'Agora could not initialize the RTC engine after a restart (error -3). Check app permissions and the configured Agora app ID.'
+            : friendlyError(e);
         _loading = false;
+        _connectionStatus = 'Call connection failed';
       });
+    } finally {
+      _joining = false;
     }
   }
 
   Future<void> _connectAgora(RtcSession session) async {
     final permissions =
         await [Permission.camera, Permission.microphone].request();
-    if (permissions.values.any((status) => !status.isGranted)) {
+    if (permissions[Permission.microphone]?.isGranted != true) {
       throw StateError(
-          'Allow camera and microphone access to start the video call.');
+          'Microphone access is needed for the call. Allow it in Settings > Apps > Jeevan > Permissions.');
     }
+    _cameraDenied = permissions[Permission.camera]?.isGranted != true;
+    if (_cameraDenied) _camOff = true;
+
+    await _pendingRelease;
+    if (!mounted) return;
 
     final engine = createAgoraRtcEngine();
     _engine = engine;
@@ -113,79 +170,295 @@ class _VideoCallScreenState extends ConsumerState<VideoCallScreen>
       appId: session.appId,
       channelProfile: ChannelProfileType.channelProfileCommunication,
     ));
-    engine.registerEventHandler(RtcEngineEventHandler(
+
+    final handler = RtcEngineEventHandler(
       onJoinChannelSuccess: (connection, elapsed) {
-        if (!mounted) return;
-        setState(() {
+        _joinWatchdog?.cancel();
+        _safeSetState(() {
           _localJoined = true;
-          _localUid = connection.localUid;
           _connectionStatus =
               _remoteUid == null ? 'Waiting for participant' : 'Connected';
         });
       },
+      onConnectionStateChanged: (connection, state, reason) {
+        switch (state) {
+          case ConnectionStateType.connectionStateConnecting:
+            if (!_localJoined) {
+              _safeSetState(() => _connectionStatus = 'Connecting to call');
+            }
+            break;
+          case ConnectionStateType.connectionStateConnected:
+            _joinWatchdog?.cancel();
+            _safeSetState(() {
+              _localJoined = true;
+              _rtcError = null;
+              _connectionStatus =
+                  _remoteUid == null ? 'Waiting for participant' : 'Connected';
+            });
+            break;
+          case ConnectionStateType.connectionStateReconnecting:
+            _safeSetState(() => _connectionStatus = 'Reconnecting…');
+            break;
+          case ConnectionStateType.connectionStateFailed:
+            _safeSetState(() {
+              _rtcError = _describeConnectionFailure(reason);
+              _connectionStatus = 'Call connection failed';
+            });
+            break;
+          default:
+            break;
+        }
+      },
       onUserJoined: (connection, remoteUid, elapsed) {
-        if (!mounted) return;
-        setState(() {
-          _remoteUid = remoteUid;
+        _safeSetState(() {
+          _remoteUid ??= remoteUid;
+          _remoteVideoOn = true;
           _connectionStatus = 'Connected';
         });
       },
       onUserOffline: (connection, remoteUid, reason) {
-        if (!mounted) return;
-        setState(() {
+        _safeSetState(() {
           if (_remoteUid == remoteUid) _remoteUid = null;
-          _connectionStatus = 'Waiting for participant';
+          if (_localJoined) _connectionStatus = 'Waiting for participant';
         });
+      },
+      onRemoteVideoStateChanged:
+          (connection, remoteUid, state, reason, elapsed) {
+        if (remoteUid != _remoteUid) return;
+        if (state == RemoteVideoState.remoteVideoStateStopped) {
+          _safeSetState(() => _remoteVideoOn = false);
+        } else if (state == RemoteVideoState.remoteVideoStateDecoding) {
+          _safeSetState(() => _remoteVideoOn = true);
+        }
+      },
+      onTokenPrivilegeWillExpire: (connection, token) {
+        unawaited(_renewToken());
+      },
+      onRequestToken: (connection) {
+        unawaited(_renewToken());
       },
       onError: (code, message) {
-        if (!mounted) return;
-        setState(() {
-          _rtcError = message;
-          _connectionStatus = 'Call connection failed';
+        // Many Agora error callbacks are recoverable; keep them as details and
+        // let onConnectionStateChanged decide whether the call actually failed.
+        _safeSetState(() {
+          _rtcError = message.isEmpty ? 'Agora error: ${code.name}' : message;
         });
       },
-    ));
+    );
+    _handler = handler;
+    engine.registerEventHandler(handler);
+
     await engine.setClientRole(role: ClientRoleType.clientRoleBroadcaster);
+    await engine.enableAudio();
     await engine.enableVideo();
-    await engine.startPreview();
+    if (_cameraDenied) {
+      await engine.enableLocalVideo(false);
+    } else {
+      await engine.startPreview();
+    }
+    await engine.setEnableSpeakerphone(_speakerOn);
+
+    if (!mounted || _engine != engine) return;
+    _safeSetState(() {
+      _engineReady = true;
+      _loading = false;
+      _connectionStatus = 'Connecting to call';
+    });
+
     await engine.joinChannelWithUserAccount(
       token: session.token,
       channelId: session.channelId,
       userAccount: session.uid,
-      options: const ChannelMediaOptions(),
+      options: ChannelMediaOptions(
+        channelProfile: ChannelProfileType.channelProfileCommunication,
+        clientRoleType: ClientRoleType.clientRoleBroadcaster,
+        publishMicrophoneTrack: !_micMuted,
+        publishCameraTrack: !_camOff,
+        autoSubscribeAudio: true,
+        autoSubscribeVideo: true,
+      ),
     );
+
+    // If Agora never confirms the join, stop showing "Connecting" forever.
+    _joinWatchdog?.cancel();
+    _joinWatchdog = Timer(const Duration(seconds: 25), () {
+      if (!mounted || _localJoined || _ending) return;
+      unawaited(_teardownEngine());
+      _safeSetState(() {
+        _error = _rtcError ??
+            'Could not connect to the call. Check your internet connection and retry.';
+        _loading = false;
+      });
+    });
   }
 
-  Future<void> _leaveAgora() async {
+  String _describeConnectionFailure(ConnectionChangedReasonType reason) {
+    switch (reason) {
+      case ConnectionChangedReasonType.connectionChangedInvalidToken:
+      case ConnectionChangedReasonType.connectionChangedTokenExpired:
+        return 'The call token was rejected or expired. Tap Retry to get a new one.';
+      case ConnectionChangedReasonType.connectionChangedInvalidAppId:
+        return 'The video service is not configured correctly (invalid app id).';
+      case ConnectionChangedReasonType.connectionChangedJoinFailed:
+        return 'Joining the call failed. Check your connection and retry.';
+      default:
+        return 'Call connection failed (${reason.name}).';
+    }
+  }
+
+  /// Fetches a fresh token and hands it to the running engine.
+  Future<void> _renewToken() async {
+    if (_renewingToken || _engine == null) return;
+    _renewingToken = true;
+    try {
+      final fresh =
+          await ref.read(apiProvider).createRtcChannel(widget.channelId);
+      await _engine?.renewToken(fresh.token);
+    } catch (_) {
+      // The current token keeps working until it expires; Agora will ask again.
+    } finally {
+      _renewingToken = false;
+    }
+  }
+
+  /// Leaves the channel and releases the engine. Runs through a single static
+  /// queue so two calls can never fight over Agora's singleton engine.
+  Future<void> _teardownEngine(
+      {Duration delay = const Duration(milliseconds: 120)}) async {
     final engine = _engine;
+    final handler = _handler;
     _engine = null;
-    if (engine == null) return;
-    try {
-      await engine.leaveChannel();
-    } catch (_) {}
-    try {
-      await engine.release();
-    } catch (_) {}
+    _handler = null;
+    _engineReady = false;
+    _joinWatchdog?.cancel();
+    if (engine == null) {
+      await _pendingRelease;
+      return;
+    }
+    // Rebuild without any AgoraVideoView before the engine goes away.
+    if (mounted) setState(() {});
+    final previous = _pendingRelease;
+    final release = () async {
+      await previous;
+      await Future<void>.delayed(delay);
+      try {
+        if (handler != null) engine.unregisterEventHandler(handler);
+      } catch (_) {}
+      try {
+        await engine.leaveChannel();
+      } catch (_) {}
+      try {
+        await engine.release();
+      } catch (_) {}
+    }();
+    _pendingRelease = release;
+    await release;
+  }
+
+  Future<void> _endCall() async {
+    if (_ending) return;
+    _ending = true;
+    _safeSetState(() => _connectionStatus = 'Ending call');
+    await _teardownEngine();
+    if (mounted) Navigator.of(context).maybePop();
+  }
+
+  void _notifyNotReady() {
+    if (mounted) showSnack(context, 'The call is still connecting…');
   }
 
   Future<void> _setMicrophoneMuted(bool muted) async {
+    final engine = _engine;
+    if (engine == null || !_engineReady) return _notifyNotReady();
+    final previous = _micMuted;
     setState(() => _micMuted = muted);
-    await _engine?.muteLocalAudioStream(muted);
+    try {
+      await engine.muteLocalAudioStream(muted);
+      try {
+        await engine.updateChannelMediaOptions(
+            ChannelMediaOptions(publishMicrophoneTrack: !muted));
+      } catch (_) {}
+    } catch (e) {
+      _safeSetState(() => _micMuted = previous);
+      if (mounted) {
+        showSnack(
+            context, 'Could not change the microphone: ${friendlyError(e)}',
+            error: true);
+      }
+    }
   }
 
   Future<void> _setCameraOff(bool off) async {
+    final engine = _engine;
+    if (engine == null || !_engineReady) return _notifyNotReady();
+    final previous = _camOff;
+
+    if (!off && _cameraDenied) {
+      final status = await Permission.camera.request();
+      if (!status.isGranted) {
+        if (mounted) {
+          showSnack(
+              context, 'Allow camera access in Settings to turn video on.',
+              error: true,
+              action: SnackBarAction(
+                  label: 'Settings', onPressed: () => openAppSettings()));
+        }
+        return;
+      }
+      _cameraDenied = false;
+    }
+
     setState(() => _camOff = off);
-    await _engine?.muteLocalVideoStream(off);
+    try {
+      if (off) {
+        await engine.muteLocalVideoStream(true);
+        await engine.enableLocalVideo(false);
+      } else {
+        await engine.enableLocalVideo(true);
+        await engine.muteLocalVideoStream(false);
+        await engine.startPreview();
+      }
+      try {
+        await engine.updateChannelMediaOptions(
+            ChannelMediaOptions(publishCameraTrack: !off));
+      } catch (_) {}
+    } catch (e) {
+      _safeSetState(() => _camOff = previous);
+      if (mounted) {
+        showSnack(context, 'Could not change the camera: ${friendlyError(e)}',
+            error: true);
+      }
+    }
   }
 
   Future<void> _setSpeakerEnabled(bool enabled) async {
+    final engine = _engine;
+    if (engine == null || !_engineReady) return _notifyNotReady();
+    final previous = _speakerOn;
     setState(() => _speakerOn = enabled);
-    await _engine?.setEnableSpeakerphone(enabled);
+    try {
+      await engine.setEnableSpeakerphone(enabled);
+    } catch (e) {
+      _safeSetState(() => _speakerOn = previous);
+    }
   }
 
   Future<void> _switchCamera() async {
-    setState(() => _frontCamera = !_frontCamera);
-    await _engine?.switchCamera();
+    final engine = _engine;
+    if (engine == null || !_engineReady) return _notifyNotReady();
+    if (_camOff) {
+      if (mounted) showSnack(context, 'Turn the camera on first.');
+      return;
+    }
+    try {
+      await engine.switchCamera();
+      _safeSetState(() => _frontCamera = !_frontCamera);
+    } catch (e) {
+      if (mounted) {
+        showSnack(context, 'Could not switch camera: ${friendlyError(e)}',
+            error: true);
+      }
+    }
   }
 
   String _fmtDuration(Duration d) {
@@ -213,15 +486,6 @@ class _VideoCallScreenState extends ConsumerState<VideoCallScreen>
   void _openSettingsPage() {
     Navigator.of(context)
         .push(MaterialPageRoute<void>(builder: (_) => const SettingsScreen()));
-  }
-
-  Future<void> _launchExternalRoom() async {
-    final uri = Uri.parse(_inviteUrl);
-    if (!await launchUrl(uri, mode: LaunchMode.externalApplication)) {
-      if (mounted)
-        showSnack(context, 'Could not launch external Agora room.',
-            error: true);
-    }
   }
 
   Future<void> _openInviteDoctorDialog() async {
@@ -582,7 +846,7 @@ class _VideoCallScreenState extends ConsumerState<VideoCallScreen>
                         icon: Icons.call_end_rounded,
                         label: 'End Call',
                         danger: true,
-                        onTap: () => Navigator.of(context).maybePop(),
+                        onTap: _endCall,
                       ),
                     ],
                   ),
@@ -595,23 +859,61 @@ class _VideoCallScreenState extends ConsumerState<VideoCallScreen>
     );
   }
 
+  // Cached controllers: creating a new VideoViewController on every rebuild makes
+  // AgoraVideoView tear down and recreate its native view (flicker / crashes).
+  VideoViewController? _localCtl;
+  RtcEngine? _localCtlEngine;
+  VideoViewController? _remoteCtl;
+  RtcEngine? _remoteCtlEngine;
+  int? _remoteCtlUid;
+
+  VideoViewController _localController(RtcEngine engine) {
+    if (_localCtl == null || _localCtlEngine != engine) {
+      _localCtl = VideoViewController(
+        rtcEngine: engine,
+        canvas: const VideoCanvas(uid: 0),
+      );
+      _localCtlEngine = engine;
+    }
+    return _localCtl!;
+  }
+
+  VideoViewController _remoteController(
+      RtcEngine engine, int uid, String channelId) {
+    if (_remoteCtl == null ||
+        _remoteCtlEngine != engine ||
+        _remoteCtlUid != uid) {
+      _remoteCtl = VideoViewController.remote(
+        rtcEngine: engine,
+        canvas: VideoCanvas(uid: uid),
+        connection: RtcConnection(channelId: channelId),
+      );
+      _remoteCtlEngine = engine;
+      _remoteCtlUid = uid;
+    }
+    return _remoteCtl!;
+  }
+
   Widget _buildActiveViewport() {
     final session = _session!;
-    final engine = _engine;
+    final engine = _engineReady ? _engine : null;
     final remoteUid = _remoteUid;
+    final showRemoteVideo =
+        engine != null && remoteUid != null && _remoteVideoOn;
+    final showLocalVideo = engine != null && !_camOff;
+    if (!showRemoteVideo) _remoteCtl = null;
+    if (!showLocalVideo) _localCtl = null;
 
     return ClipRRect(
       borderRadius: BorderRadius.circular(20),
       child: Stack(
         fit: StackFit.expand,
         children: [
-          if (engine != null && remoteUid != null)
+          if (showRemoteVideo)
             AgoraVideoView(
-              controller: VideoViewController.remote(
-                rtcEngine: engine,
-                canvas: VideoCanvas(uid: remoteUid),
-                connection: RtcConnection(channelId: session.channelId),
-              ),
+              key: ValueKey('remote-$remoteUid'),
+              controller:
+                  _remoteController(engine, remoteUid, session.channelId),
             )
           else
             Container(
@@ -622,15 +924,21 @@ class _VideoCallScreenState extends ConsumerState<VideoCallScreen>
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   Icon(
-                    _localJoined
-                        ? Icons.medical_services_rounded
-                        : Icons.wifi_calling_3_rounded,
+                    remoteUid != null
+                        ? Icons.videocam_off_rounded
+                        : (_localJoined
+                            ? Icons.medical_services_rounded
+                            : Icons.wifi_calling_3_rounded),
                     color: Palette.teal,
                     size: 54,
                   ),
                   const SizedBox(height: 14),
                   Text(
-                    _localJoined ? 'You are in the call' : _connectionStatus,
+                    remoteUid != null
+                        ? 'Participant camera is off'
+                        : (_localJoined
+                            ? 'You are in the call'
+                            : _connectionStatus),
                     textAlign: TextAlign.center,
                     style: const TextStyle(
                         color: Palette.text,
@@ -639,8 +947,10 @@ class _VideoCallScreenState extends ConsumerState<VideoCallScreen>
                   ),
                   const SizedBox(height: 7),
                   Text(
-                    _rtcError ??
-                        'Waiting for a doctor or caregiver to join room ${session.channelId}.',
+                    remoteUid != null
+                        ? 'You can still hear them.'
+                        : (_rtcError ??
+                            'Waiting for a doctor or caregiver to join room ${session.channelId}.'),
                     textAlign: TextAlign.center,
                     style: const TextStyle(
                         color: Palette.textDim, fontSize: 13, height: 1.4),
@@ -666,15 +976,13 @@ class _VideoCallScreenState extends ConsumerState<VideoCallScreen>
                   width: 112,
                   height: 154,
                   color: Palette.surfaceHi,
-                  child: _camOff
+                  child: !showLocalVideo
                       ? const Center(
                           child: Icon(Icons.videocam_off_rounded,
                               color: Palette.textDim, size: 28))
                       : AgoraVideoView(
-                          controller: VideoViewController(
-                            rtcEngine: engine,
-                            canvas: VideoCanvas(uid: _localUid ?? 0),
-                          ),
+                          key: const ValueKey('local-preview'),
+                          controller: _localController(engine),
                         ),
                 ),
               ),
@@ -723,15 +1031,14 @@ class _VideoCallScreenState extends ConsumerState<VideoCallScreen>
           ),
           const SizedBox(height: 14),
           const Text(
-            'Agora RTC Token Server Not Configured',
+            'Could not start the video call',
             textAlign: TextAlign.center,
             style: TextStyle(
                 color: Palette.text, fontSize: 18, fontWeight: FontWeight.w800),
           ),
           const SizedBox(height: 8),
           Text(
-            _error ??
-                'Set AGORA_APP_ID and AGORA_APP_CERTIFICATE in backend/.env to mint signed 007 RTC tokens.',
+            _error ?? 'Something went wrong while connecting. Please retry.',
             textAlign: TextAlign.center,
             style: const TextStyle(
                 color: Palette.textDim, fontSize: 13, height: 1.4),

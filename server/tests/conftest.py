@@ -30,8 +30,10 @@ def settings() -> Settings:
     return Settings(
         _env_file=None,
         supabase_url="https://test.supabase.co",
+        supabase_service_role_key="",
         supabase_jwt_secret=SECRET,
         device_api_key=DEVICE_KEY,
+        gemini_api_key="",
         sensor_sequence="read_max30102:15,read_dht11:4,read_ad8232:6",
     )
 

@@ -8,6 +8,7 @@
 // the app distinguish this separate ESP32 from the watch.
 #define STICK_BLE_DEVICE_NAME       "Jeevan-Stick"
 #define BLE_NOTIFY_INTERVAL_MS      100
+#define BLE_NOTIFY_WARMUP_MS        500
 #define JEEVAN_BLE_SERVICE_UUID     "4a455645-0001-4c2b-9d3a-5a65657600a1"
 #define JEEVAN_BLE_VITALS_CHAR_UUID "4a455645-0002-4c2b-9d3a-5a65657600a1"
 #define JEEVAN_BLE_COMMAND_CHAR_UUID "4a455645-0003-4c2b-9d3a-5a65657600a1"
@@ -33,15 +34,16 @@
 #define LDR_PRINT_INTERVAL_MS   500
 
 #define OBSTACLE_WARN_CM        80
+#define OBSTACLE_CLEAR_CM       95
 #define OBSTACLE_NEAR_CM        35
 #define CONTACT_CM              4
 #define CONTACT_HINT_CM         15
 #define MAX_RANGE_CM            400
-#define ECHO_TIMEOUT_US         45000UL
+#define ECHO_TIMEOUT_US         25000UL
 #define SENSOR_GAP_MS           30
-#define GUIDANCE_STABLE_CYCLES  3
+#define GUIDANCE_STABLE_CYCLES  1
 #define GUIDANCE_REPEAT_MS      8000
-#define GUIDANCE_MIN_GAP_MS     4000
+#define GUIDANCE_MIN_GAP_MS     250
 #define STICK_PRINT_INTERVAL_MS 500
 #define SERIAL_BAUD             115200
 

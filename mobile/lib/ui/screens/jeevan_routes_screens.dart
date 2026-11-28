@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
@@ -15,6 +16,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../../core/config.dart';
 import '../../core/theme.dart';
 import '../../data/ble_service.dart';
+import '../../data/api_client.dart' show haversineMeters;
 import '../../data/medication_reminder_service.dart';
 import '../../data/models.dart';
 import '../../state/providers.dart';
@@ -733,32 +735,14 @@ class _HealthVaultRouteScreenState
     required WidgetBuilder builder,
     bool barrierDismissible = true,
   }) async {
-    final navigator = Navigator.of(context, rootNavigator: true);
-    final themes = InheritedTheme.capture(from: context, to: navigator.context);
-    final direction = Directionality.of(context);
-    final theme = Theme.of(context);
-    final media = MediaQuery.of(context);
-    final route = DialogRoute<T>(
+    final result = await showDialog<T>(
       context: context,
-      builder: (dialogContext) => Directionality(
-        textDirection: direction,
-        child: Theme(
-          data: theme,
-          child: MediaQuery(data: media, child: builder(dialogContext)),
-        ),
-      ),
-      themes: themes,
       barrierDismissible: barrierDismissible,
-      barrierColor: DialogTheme.of(context).barrierColor ??
-          Theme.of(context).dialogTheme.barrierColor ??
-          Colors.black54,
-      barrierLabel: MaterialLocalizations.of(context).modalBarrierDismissLabel,
-      traversalEdgeBehavior: TraversalEdgeBehavior.closedLoop,
+      builder: builder,
     );
-    final result = await navigator.push<T>(route);
-    // The pushed future completes as soon as pop starts; wait until Flutter
-    // removes the dialog's overlay entries before rebuilding the vault below.
-    await route.completed;
+    // Wait for the dialog route and inherited-widget dependents to detach
+    // before the vault screen rebuilds its locked/unlocked subtree.
+    await WidgetsBinding.instance.endOfFrame;
     return result;
   }
 
@@ -923,12 +907,12 @@ class _HealthVaultRouteScreenState
           FilledButton(
             onPressed: () async {
               if (passCtrl.text.length < 6) {
-                showSnack(ctx, 'Password must be at least 6 characters',
+                showSnack(context, 'Password must be at least 6 characters',
                     error: true);
                 return;
               }
               if (passCtrl.text != confirmCtrl.text) {
-                showSnack(ctx, 'Passwords do not match', error: true);
+                showSnack(context, 'Passwords do not match', error: true);
                 return;
               }
               final hash = _hashPassword(passCtrl.text);
@@ -936,7 +920,7 @@ class _HealthVaultRouteScreenState
                 await ref.read(apiProvider).healthVaultSetPassword(hash);
                 if (ctx.mounted) Navigator.of(ctx).pop(hash);
               } catch (e) {
-                if (ctx.mounted) showSnack(ctx, 'Error: $e', error: true);
+                if (ctx.mounted) showSnack(context, 'Error: $e', error: true);
               }
             },
             child: const Text('Set Password'),
@@ -993,7 +977,7 @@ class _HealthVaultRouteScreenState
               if (_verifyPassword(passCtrl.text)) {
                 Navigator.of(ctx).pop(true);
               } else {
-                showSnack(ctx, 'Incorrect password', error: true);
+                showSnack(context, 'Incorrect password', error: true);
               }
             },
             child: const Text('Unlock'),
@@ -1041,7 +1025,7 @@ class _HealthVaultRouteScreenState
               if (_verifyPassword(passCtrl.text)) {
                 Navigator.of(ctx).pop(true);
               } else {
-                showSnack(ctx, 'Incorrect password', error: true);
+                showSnack(context, 'Incorrect password', error: true);
               }
             },
             child: const Text('Unlock Vault'),
@@ -1179,18 +1163,24 @@ class _HealthVaultRouteScreenState
     );
   }
 
-  void _openUploadDialog() async {
-    if (!await _promptPassword('upload document')) return;
-    if (!mounted) return;
+  Future<void> _openUploadDialog() async {
+    if (!await _promptPassword('upload document') || !mounted) return;
+
     final titleCtrl = TextEditingController();
     final descCtrl = TextEditingController();
     final doctorCtrl = TextEditingController();
     final hospitalCtrl = TextEditingController();
     String category = 'prescription';
     bool uploading = false;
+    bool dialogOpen = true;
+    bool capturePhotoRequested = false;
+    bool uploadSucceeded = false;
+    String? uploadedTitle;
     PlatformFile? selectedFile;
     Uint8List? selectedBytes;
-    Future<void> chooseFile(StateSetter setDialogState) async {
+
+    Future<void> chooseFile(
+        BuildContext dialogContext, StateSetter setDialogState) async {
       try {
         final result = await FilePicker.pickFiles(
           type: FileType.custom,
@@ -1212,16 +1202,32 @@ class _HealthVaultRouteScreenState
         if (file == null) return;
         final bytes = file.bytes;
         if (bytes == null || bytes.isEmpty) {
-          if (mounted)
+          if (mounted &&
+              dialogContext.mounted &&
+              dialogOpen &&
+              (ModalRoute.of(dialogContext)?.isCurrent ?? false)) {
             showSnack(
-                context, 'Could not read this file. Please choose it again.',
-                error: true);
+              context,
+              'Could not read this file. Please choose it again.',
+              error: true,
+            );
+          }
           return;
         }
         if (bytes.lengthInBytes > 15 * 1024 * 1024) {
-          if (mounted)
+          if (mounted &&
+              dialogContext.mounted &&
+              dialogOpen &&
+              (ModalRoute.of(dialogContext)?.isCurrent ?? false)) {
             showSnack(context, 'Choose a file smaller than 15 MB.',
                 error: true);
+          }
+          return;
+        }
+        if (!mounted ||
+            !dialogContext.mounted ||
+            !dialogOpen ||
+            !(ModalRoute.of(dialogContext)?.isCurrent ?? false)) {
           return;
         }
         setDialogState(() {
@@ -1229,187 +1235,260 @@ class _HealthVaultRouteScreenState
           selectedBytes = bytes;
         });
       } catch (e) {
-        if (mounted)
+        if (mounted &&
+            dialogContext.mounted &&
+            dialogOpen &&
+            (ModalRoute.of(dialogContext)?.isCurrent ?? false)) {
           showSnack(context, 'Could not open the document picker: $e',
               error: true);
+        }
       }
     }
 
-    await showDialog<void>(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialogState) => AlertDialog(
-          backgroundColor: Palette.surface,
-          shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(22),
-              side: const BorderSide(color: Palette.outline)),
-          title: const Text('📄 Upload Medical Document',
-              style:
-                  TextStyle(color: Palette.text, fontWeight: FontWeight.w800)),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                TextField(
-                    controller: titleCtrl,
-                    decoration: const InputDecoration(
-                        labelText: 'Document Title *',
-                        hintText: 'e.g., Blood Report Nov 2026')),
-                const SizedBox(height: 10),
-                OutlinedButton.icon(
-                  onPressed:
-                      uploading ? null : () => chooseFile(setDialogState),
-                  icon: const Icon(Icons.attach_file_rounded),
-                  label: Text(selectedFile?.name ?? 'Choose PDF or image'),
+    try {
+      await _showVaultDialog<bool>(
+        barrierDismissible: false,
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, setDialogState) {
+            final fileLabel =
+                selectedFile?.name ?? 'Choose a document or image';
+            final fileSizeKb = selectedBytes == null
+                ? null
+                : (selectedBytes!.lengthInBytes / 1024).toStringAsFixed(0);
+
+            return AlertDialog(
+              backgroundColor: Palette.surface,
+              shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(22),
+                  side: const BorderSide(color: Palette.outline)),
+              title: const Text('📄 Upload Medical Document',
+                  style: TextStyle(
+                      color: Palette.text, fontWeight: FontWeight.w800)),
+              content: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    TextField(
+                        controller: titleCtrl,
+                        decoration: const InputDecoration(
+                            labelText: 'Document Title *',
+                            hintText: 'e.g., Blood Report Nov 2026')),
+                    const SizedBox(height: 10),
+                    OutlinedButton.icon(
+                      onPressed: uploading
+                          ? null
+                          : () => chooseFile(ctx, setDialogState),
+                      icon: const Icon(Icons.attach_file_rounded),
+                      label: Text(fileLabel),
+                    ),
+                    if (selectedFile != null && fileSizeKb != null)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 4),
+                        child: Text(
+                            '$fileSizeKb KB  stored privately in your vault',
+                            style: const TextStyle(
+                                color: Palette.textDim, fontSize: 11)),
+                      ),
+                    const SizedBox(height: 8),
+                    OutlinedButton.icon(
+                      onPressed: uploading
+                          ? null
+                          : () {
+                              capturePhotoRequested = true;
+                              dialogOpen = false;
+                              Navigator.of(ctx).pop(false);
+                            },
+                      icon: const Icon(Icons.camera_alt_rounded),
+                      label: const Text('Take a photo and save it'),
+                    ),
+                    const SizedBox(height: 10),
+                    DropdownButtonFormField<String>(
+                      value: category,
+                      decoration: const InputDecoration(labelText: 'Category'),
+                      items: _categories
+                          .where((c) => c != 'All Records')
+                          .map((c) => DropdownMenuItem(
+                              value: c, child: Text(_categoryLabels[c] ?? c)))
+                          .toList(),
+                      onChanged: (v) {
+                        if (v != null) category = v;
+                      },
+                    ),
+                    const SizedBox(height: 10),
+                    TextField(
+                        controller: descCtrl,
+                        minLines: 2,
+                        maxLines: 3,
+                        decoration: const InputDecoration(
+                            labelText: 'Description (optional)')),
+                    const SizedBox(height: 10),
+                    TextField(
+                        controller: doctorCtrl,
+                        decoration: const InputDecoration(
+                            labelText: 'Doctor Name (optional)')),
+                    const SizedBox(height: 10),
+                    TextField(
+                        controller: hospitalCtrl,
+                        decoration: const InputDecoration(
+                            labelText: 'Hospital Name (optional)')),
+                  ],
                 ),
-                if (selectedFile != null && selectedBytes != null)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 4),
-                    child: Text(
-                        '${(selectedBytes!.lengthInBytes / 1024).toStringAsFixed(0)} KB  stored privately in your vault',
-                        style: const TextStyle(
-                            color: Palette.textDim, fontSize: 11)),
-                  ),
-                const SizedBox(height: 10),
-                DropdownButtonFormField<String>(
-                  value: category,
-                  decoration: const InputDecoration(labelText: 'Category'),
-                  items: _categories
-                      .where((c) => c != 'All Records')
-                      .map((c) => DropdownMenuItem(
-                          value: c, child: Text(_categoryLabels[c] ?? c)))
-                      .toList(),
-                  onChanged: (v) {
-                    if (v != null) category = v;
-                  },
+              ),
+              actions: [
+                TextButton(
+                  onPressed: uploading
+                      ? null
+                      : () {
+                          dialogOpen = false;
+                          Navigator.of(ctx).pop(false);
+                        },
+                  child: const Text('Cancel'),
                 ),
-                const SizedBox(height: 10),
-                TextField(
-                    controller: descCtrl,
-                    minLines: 2,
-                    maxLines: 3,
-                    decoration: const InputDecoration(
-                        labelText: 'Description (optional)')),
-                const SizedBox(height: 10),
-                TextField(
-                    controller: doctorCtrl,
-                    decoration: const InputDecoration(
-                        labelText: 'Doctor Name (optional)')),
-                const SizedBox(height: 10),
-                TextField(
-                    controller: hospitalCtrl,
-                    decoration: const InputDecoration(
-                        labelText: 'Hospital Name (optional)')),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(
-                onPressed: uploading ? null : () => Navigator.of(ctx).pop(),
-                child: const Text('Cancel')),
-            FilledButton.icon(
-              onPressed: uploading
-                  ? null
-                  : () async {
-                      final title = titleCtrl.text.trim();
-                      if (title.isEmpty) {
-                        showSnack(ctx, 'Please enter a document title',
-                            error: true);
-                        return;
-                      }
-                      if (selectedFile == null || selectedBytes == null) {
-                        showSnack(ctx, 'Choose a PDF or image to upload.',
-                            error: true);
-                        return;
-                      }
-                      setDialogState(() => uploading = true);
-                      String? storagePath;
-                      try {
-                        final userId =
-                            ref.read(authProvider).session?.userId ?? '';
-                        if (userId.isEmpty)
-                          throw StateError(
-                              'Sign in again before uploading a document.');
-                        final safeName = selectedFile!.name
-                            .replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
-                        final extension =
-                            safeName.split('.').last.toLowerCase();
-                        final mimeType = switch (extension) {
-                          'pdf' => 'application/pdf',
-                          'docx' =>
-                            'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-                          'txt' => 'text/plain',
-                          'md' => 'text/markdown',
-                          'csv' => 'text/csv',
-                          'rtf' => 'text/rtf',
-                          'png' => 'image/png',
-                          'webp' => 'image/webp',
-                          'jpg' || 'jpeg' => 'image/jpeg',
-                          _ => 'application/octet-stream',
-                        };
-                        storagePath =
-                            '$userId/${DateTime.now().microsecondsSinceEpoch}_$safeName';
-                        storagePath =
-                            await ref.read(supabaseProvider).uploadStorageFile(
+                FilledButton.icon(
+                  onPressed: uploading
+                      ? null
+                      : () async {
+                          final title = titleCtrl.text.trim();
+                          if (title.isEmpty) {
+                            showSnack(context, 'Please enter a document title',
+                                error: true);
+                            return;
+                          }
+                          if (selectedFile == null || selectedBytes == null) {
+                            showSnack(context,
+                                'Choose a document or take a photo first.',
+                                error: true);
+                            return;
+                          }
+
+                          setDialogState(() => uploading = true);
+                          String? storagePath;
+                          try {
+                            final userId =
+                                ref.read(authProvider).session?.userId ?? '';
+                            if (userId.isEmpty) {
+                              throw StateError(
+                                  'Sign in again before uploading a document.');
+                            }
+                            final safeName = selectedFile!.name
+                                .replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
+                            final extension =
+                                safeName.split('.').last.toLowerCase();
+                            final mimeType = switch (extension) {
+                              'pdf' => 'application/pdf',
+                              'docx' =>
+                                'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+                              'txt' => 'text/plain',
+                              'md' => 'text/markdown',
+                              'csv' => 'text/csv',
+                              'rtf' => 'text/rtf',
+                              'png' => 'image/png',
+                              'webp' => 'image/webp',
+                              'jpg' || 'jpeg' => 'image/jpeg',
+                              _ => 'application/octet-stream',
+                            };
+                            final timestamp =
+                                DateTime.now().microsecondsSinceEpoch;
+                            final requestedPath = '$userId/' +
+                                timestamp.toString() +
+                                '_$safeName';
+                            storagePath = await ref
+                                .read(supabaseProvider)
+                                .uploadStorageFile(
                                   'health-vault',
-                                  storagePath,
+                                  requestedPath,
                                   selectedBytes!,
                                   mimeType,
                                 );
-                        await ref.read(apiProvider).healthVaultUpload(
-                              title: title,
-                              category: category,
-                              description: descCtrl.text.trim().isNotEmpty
-                                  ? descCtrl.text.trim()
-                                  : null,
-                              doctorName: doctorCtrl.text.trim().isNotEmpty
-                                  ? doctorCtrl.text.trim()
-                                  : null,
-                              hospitalName: hospitalCtrl.text.trim().isNotEmpty
-                                  ? hospitalCtrl.text.trim()
-                                  : null,
-                              fileUrl: storagePath,
-                              fileName: selectedFile!.name,
-                              fileSize: selectedBytes!.lengthInBytes,
-                              fileType: mimeType,
-                            );
-                        await _fetchDocuments();
-                        if (ctx.mounted) Navigator.of(ctx).pop();
-                        if (mounted)
-                          showSnack(context,
-                              'Document "$title" saved to Health Vault!');
-                      } catch (e) {
-                        if (storagePath != null) {
-                          try {
-                            await ref
-                                .read(supabaseProvider)
-                                .deleteStorageFile('health-vault', storagePath);
-                          } catch (_) {}
-                        }
-                        if (ctx.mounted)
-                          showSnack(ctx, 'Upload error: $e', error: true);
-                      } finally {
-                        if (ctx.mounted)
-                          setDialogState(() => uploading = false);
-                      }
-                    },
-              icon: uploading
-                  ? const SizedBox(
-                      width: 16,
-                      height: 16,
-                      child: CircularProgressIndicator(
-                          strokeWidth: 2, color: Colors.white))
-                  : const Icon(Icons.upload_file_rounded, size: 16),
-              label: Text(uploading ? 'Saving' : 'Save Document'),
-            ),
-          ],
+                            await ref.read(apiProvider).healthVaultUpload(
+                                  title: title,
+                                  category: category,
+                                  description: descCtrl.text.trim().isNotEmpty
+                                      ? descCtrl.text.trim()
+                                      : null,
+                                  doctorName: doctorCtrl.text.trim().isNotEmpty
+                                      ? doctorCtrl.text.trim()
+                                      : null,
+                                  hospitalName:
+                                      hospitalCtrl.text.trim().isNotEmpty
+                                          ? hospitalCtrl.text.trim()
+                                          : null,
+                                  fileUrl: storagePath,
+                                  fileName: selectedFile!.name,
+                                  fileSize: selectedBytes!.lengthInBytes,
+                                  fileType: mimeType,
+                                );
+                            uploadSucceeded = true;
+                            uploadedTitle = title;
+                            dialogOpen = false;
+                            if (ctx.mounted) {
+                              Navigator.of(ctx).pop(true);
+                            }
+                          } catch (e) {
+                            if (storagePath != null) {
+                              try {
+                                await ref
+                                    .read(supabaseProvider)
+                                    .deleteStorageFile(
+                                        'health-vault', storagePath);
+                              } catch (_) {}
+                            }
+                            if (mounted &&
+                                ctx.mounted &&
+                                dialogOpen &&
+                                (ModalRoute.of(ctx)?.isCurrent ?? false)) {
+                              showSnack(context, 'Upload error: $e',
+                                  error: true);
+                            }
+                          } finally {
+                            if (ctx.mounted &&
+                                dialogOpen &&
+                                (ModalRoute.of(ctx)?.isCurrent ?? false)) {
+                              setDialogState(() => uploading = false);
+                            }
+                          }
+                        },
+                  icon: uploading
+                      ? const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(
+                              strokeWidth: 2, color: Colors.white))
+                      : const Icon(Icons.upload_file_rounded, size: 16),
+                  label: Text(uploading ? 'Saving' : 'Save Document'),
+                ),
+              ],
+            );
+          },
         ),
-      ),
-    );
-    titleCtrl.dispose();
-    descCtrl.dispose();
-    doctorCtrl.dispose();
-    hospitalCtrl.dispose();
+      );
+    } finally {
+      titleCtrl.dispose();
+      descCtrl.dispose();
+      doctorCtrl.dispose();
+      hospitalCtrl.dispose();
+    }
+
+    if (!mounted) return;
+    if (capturePhotoRequested) {
+      await _captureAndSavePhoto();
+      return;
+    }
+    if (uploadSucceeded) {
+      try {
+        await _fetchDocuments();
+        if (mounted) {
+          final savedTitle = uploadedTitle ?? 'document';
+          showSnack(context, 'Document $savedTitle saved to Health Vault!');
+        }
+      } catch (e) {
+        if (mounted) {
+          showSnack(context,
+              'Document saved, but the vault list could not refresh: $e',
+              error: true);
+        }
+      }
+    }
   }
 
   void _deleteDocument(Map<String, dynamic> doc) async {
@@ -1672,10 +1751,27 @@ class _HealthVaultRouteScreenState
                         style:
                             TextStyle(color: Palette.textMuted, fontSize: 13)),
                     const SizedBox(height: 16),
-                    FilledButton.icon(
-                        onPressed: _openUploadDialog,
-                        icon: const Icon(Icons.upload_file_rounded, size: 18),
-                        label: const Text('Upload Document')),
+                    Wrap(
+                      alignment: WrapAlignment.center,
+                      spacing: 10,
+                      runSpacing: 8,
+                      children: [
+                        FilledButton.icon(
+                          onPressed: _openUploadDialog,
+                          icon: const Icon(Icons.upload_file_rounded, size: 18),
+                          label: const Text('Upload Document'),
+                        ),
+                        OutlinedButton.icon(
+                          onPressed: _savingCapturedPhoto
+                              ? null
+                              : _captureAndSavePhoto,
+                          icon: const Icon(Icons.camera_alt_rounded, size: 18),
+                          label: Text(_savingCapturedPhoto
+                              ? 'Saving photo'
+                              : 'Take a Photo'),
+                        ),
+                      ],
+                    ),
                   ],
                 ),
               )
@@ -1779,6 +1875,7 @@ class _MediscanRouteScreenState extends ConsumerState<MediscanRouteScreen> {
   XFile? _selectedFile;
   Uint8List? _fileBytes;
   String _selectedMimeType = 'image/jpeg';
+  double? _selectedImageAspectRatio;
 
   bool _docBusy = false;
   Map<String, dynamic>? _docResult;
@@ -1829,10 +1926,12 @@ class _MediscanRouteScreenState extends ConsumerState<MediscanRouteScreen> {
           source: source, maxWidth: 1600, maxHeight: 1600, imageQuality: 85);
       if (photo != null) {
         final bytes = await photo.readAsBytes();
+        final aspectRatio = await _decodeImageAspectRatio(bytes);
         setState(() {
           _selectedFile = photo;
           _fileBytes = bytes;
           _selectedMimeType = photo.mimeType ?? 'image/jpeg';
+          _selectedImageAspectRatio = aspectRatio;
         });
         if (mounted) {
           showSnack(context,
@@ -1890,11 +1989,15 @@ class _MediscanRouteScreenState extends ConsumerState<MediscanRouteScreen> {
         return;
       }
       final mimeType = _mimeTypeForFileName(file.name);
+      final aspectRatio = mimeType.startsWith('image/')
+          ? await _decodeImageAspectRatio(bytes)
+          : null;
       setState(() {
         _selectedFile =
             XFile.fromData(bytes, name: file.name, mimeType: mimeType);
         _fileBytes = bytes;
         _selectedMimeType = mimeType;
+        _selectedImageAspectRatio = aspectRatio;
       });
       if (mounted) showSnack(context, 'Document attached: ${file.name}');
     } catch (e) {
@@ -1908,7 +2011,24 @@ class _MediscanRouteScreenState extends ConsumerState<MediscanRouteScreen> {
       _selectedFile = null;
       _fileBytes = null;
       _selectedMimeType = 'image/jpeg';
+      _selectedImageAspectRatio = null;
     });
+  }
+
+  Future<double?> _decodeImageAspectRatio(Uint8List bytes) async {
+    ui.Codec? codec;
+    ui.Image? image;
+    try {
+      codec = await ui.instantiateImageCodec(bytes);
+      final frame = await codec.getNextFrame();
+      image = frame.image;
+      return image.height == 0 ? null : image.width / image.height;
+    } catch (_) {
+      return null;
+    } finally {
+      image?.dispose();
+      codec?.dispose();
+    }
   }
 
   Future<void> _saveToSupabase(
@@ -2472,6 +2592,10 @@ class _MediscanRouteScreenState extends ConsumerState<MediscanRouteScreen> {
           Text(assessment,
               style: const TextStyle(
                   fontSize: 13.5, color: Palette.textDim, height: 1.45)),
+          if (_fileBytes != null && _selectedMimeType.startsWith('image/')) ...[
+            const SizedBox(height: 14),
+            _buildImagingImageOverlay(findings),
+          ],
           if (findings.isNotEmpty) ...[
             const SizedBox(height: 14),
             const Text('Radiology Findings',
@@ -2587,6 +2711,192 @@ class _MediscanRouteScreenState extends ConsumerState<MediscanRouteScreen> {
     );
   }
 
+  Widget _buildImagingImageOverlay(List<Map> findings) {
+    final bytes = _fileBytes;
+    if (bytes == null || !_selectedMimeType.startsWith('image/')) {
+      return const SizedBox.shrink();
+    }
+    final aspectRatio = _selectedImageAspectRatio ?? 1.0;
+    final markers = <({Map finding, double x, double y})>[];
+    for (final finding in findings) {
+      final rawBox = finding['boundingBox'] ?? finding['bbox'];
+      if (rawBox is! Map) continue;
+      final x = rawBox['x'];
+      final y = rawBox['y'];
+      if (x is! num || y is! num) continue;
+      final boxWidth = rawBox['width'];
+      final boxHeight = rawBox['height'];
+      final centerX =
+          x.toDouble() + (boxWidth is num ? boxWidth.toDouble() / 2 : 0);
+      final centerY =
+          y.toDouble() + (boxHeight is num ? boxHeight.toDouble() / 2 : 0);
+      if (centerX < 0 || centerX > 100 || centerY < 0 || centerY > 100) {
+        continue;
+      }
+      markers.add((finding: finding, x: centerX, y: centerY));
+    }
+
+    Color severityColor(String severity) {
+      final value = severity.toLowerCase();
+      if (value.contains('critical') ||
+          value.contains('severe') ||
+          value.contains('urgent')) return Palette.red;
+      if (value.contains('moderate') || value.contains('medium')) {
+        return Palette.orange;
+      }
+      if (value.contains('mild') || value.contains('low')) return Palette.teal;
+      return Palette.blue;
+    }
+
+    return Container(
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: const Color(0xFF101827),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: Palette.blue.withOpacity(0.35)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text('Image Findings Map',
+              style: TextStyle(
+                  color: Colors.white,
+                  fontWeight: FontWeight.w800,
+                  fontSize: 13)),
+          const SizedBox(height: 8),
+          LayoutBuilder(builder: (context, constraints) {
+            final width = math.min(constraints.maxWidth, 300 * aspectRatio);
+            final height = width / aspectRatio;
+            return Center(
+              child: SizedBox(
+                width: width,
+                height: height,
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(8),
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      Image.memory(bytes, fit: BoxFit.fill),
+                      for (var i = 0; i < markers.length; i++)
+                        Positioned(
+                          left: width * markers[i].x / 100 - 15,
+                          top: height * markers[i].y / 100 - 15,
+                          child: Material(
+                            color: severityColor(
+                                markers[i].finding['severity']?.toString() ??
+                                    ''),
+                            elevation: 4,
+                            shape: const CircleBorder(),
+                            child: InkWell(
+                              customBorder: const CircleBorder(),
+                              onTap: () =>
+                                  _showImagingFinding(markers[i].finding),
+                              child: SizedBox(
+                                width: 30,
+                                height: 30,
+                                child: Center(
+                                  child: Text('${i + 1}',
+                                      style: const TextStyle(
+                                          color: Colors.white,
+                                          fontWeight: FontWeight.w900,
+                                          fontSize: 12)),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+            );
+          }),
+          const SizedBox(height: 8),
+          if (markers.isEmpty)
+            const Text(
+                'No image-localized findings were returned. Findings are not marked when the model cannot locate them on the supplied image.',
+                style: TextStyle(color: Colors.white70, fontSize: 11.5))
+          else
+            Wrap(spacing: 12, runSpacing: 4, children: [
+              for (final entry in const [
+                ('Critical / severe', Palette.red),
+                ('Moderate', Palette.orange),
+                ('Mild', Palette.teal),
+                ('Unspecified', Palette.blue),
+              ])
+                Row(mainAxisSize: MainAxisSize.min, children: [
+                  Container(
+                      width: 8,
+                      height: 8,
+                      decoration: BoxDecoration(
+                          color: entry.$2, shape: BoxShape.circle)),
+                  const SizedBox(width: 4),
+                  Text(entry.$1,
+                      style:
+                          const TextStyle(color: Colors.white70, fontSize: 10)),
+                ]),
+            ]),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _showImagingFinding(Map finding) async {
+    final severity = finding['severity']?.toString() ?? 'Unspecified';
+    await showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 8, 20, 24),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(finding['finding']?.toString() ?? 'Imaging finding',
+                    style: const TextStyle(
+                        color: Palette.text,
+                        fontSize: 19,
+                        fontWeight: FontWeight.w800)),
+                const SizedBox(height: 8),
+                _BadgePill(text: severity.toUpperCase(), color: Palette.orange),
+                for (final item in [
+                  ('Description', finding['description']),
+                  ('Location', finding['location']),
+                  ('Likelihood', finding['likelihood']),
+                  ('Clinical significance', finding['clinicalSignificance']),
+                  ('Suggested follow-up', finding['followUp']),
+                ])
+                  if (item.$2 != null && item.$2.toString().trim().isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 12),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(item.$1,
+                              style: const TextStyle(
+                                  fontWeight: FontWeight.w800,
+                                  color: Palette.text)),
+                          const SizedBox(height: 3),
+                          Text(item.$2.toString(),
+                              style: const TextStyle(
+                                  color: Palette.textDim, height: 1.4)),
+                        ],
+                      ),
+                    ),
+                const SizedBox(height: 10),
+                const Text(
+                    'Informational AI review only. Have the original study reviewed by a qualified clinician.',
+                    style: TextStyle(color: Palette.textMuted, fontSize: 11)),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   String _buildIngredientTabContent() {
     final med = _medSearchCtrl.text.trim();
     final res = _medResult;
@@ -2618,6 +2928,12 @@ class _MediscanRouteScreenState extends ConsumerState<MediscanRouteScreen> {
       };
 
       final keys = keyVariants[_ingredientSubTab] ?? [];
+      final extraNotes = [
+        if ((res['formulationCaveat']?.toString() ?? '').trim().isNotEmpty)
+          '**Formulation note:** ${res['formulationCaveat']}',
+        if ((res['disclaimer']?.toString() ?? '').trim().isNotEmpty)
+          '**Safety note:** ${res['disclaimer']}',
+      ].join('\n\n');
       for (final key in keys) {
         if (res[key] != null) {
           final val = res[key];
@@ -2625,14 +2941,23 @@ class _MediscanRouteScreenState extends ConsumerState<MediscanRouteScreen> {
             if (val.isEmpty) continue;
             final items = val.map((item) {
               if (item is Map) {
-                return '- **${item['name'] ?? item['role'] ?? ''}**: ${item['description'] ?? item['type'] ?? ''}';
+                final name = item['name'] ?? item['role'] ?? 'Detail';
+                final details = item.entries
+                    .where((entry) =>
+                        entry.key != 'name' &&
+                        entry.key != 'role' &&
+                        entry.value != null &&
+                        entry.value.toString().trim().isNotEmpty)
+                    .map((entry) => '${entry.key}: ${entry.value}')
+                    .join('; ');
+                return '- **$name**${details.isEmpty ? '' : ': $details'}';
               }
               return '- $item';
             }).join('\n');
-            return '### ${tabLabels[_ingredientSubTab]} ($med)\n$items';
+            return '### ${tabLabels[_ingredientSubTab]} ($med)\n$items${extraNotes.isEmpty ? '' : '\n\n$extraNotes'}';
           }
           if (val != null && val.toString().trim().isNotEmpty) {
-            return '### ${tabLabels[_ingredientSubTab]} ($med)\n$val';
+            return '### ${tabLabels[_ingredientSubTab]} ($med)\n$val${extraNotes.isEmpty ? '' : '\n\n$extraNotes'}';
           }
         }
       }
@@ -2641,7 +2966,7 @@ class _MediscanRouteScreenState extends ConsumerState<MediscanRouteScreen> {
           res['analysis']?.toString() ??
           res['summary']?.toString();
       if (fullText != null && fullText.isNotEmpty) {
-        return '### ${tabLabels[_ingredientSubTab]} ($med)\n$fullText';
+        return '### ${tabLabels[_ingredientSubTab]} ($med)\n$fullText${extraNotes.isEmpty ? '' : '\n\n$extraNotes'}';
       }
     }
 
@@ -3625,18 +3950,34 @@ class _SymptomCheckerRouteScreenState
           ),
           // Anatomical silhouette canvas
           Positioned.fill(
-            child: AnimatedBuilder(
-              animation: _pulseController,
-              builder: (ctx, child) {
-                return CustomPaint(
-                  painter: _AnatomySilhouettePainter(
-                    backView: _backView,
-                    selectedRegion: _selectedRegion,
-                    pulseValue: _pulseController.value,
-                  ),
-                );
-              },
-            ),
+            child: LayoutBuilder(builder: (ctx, constraints) {
+              final size = Size(constraints.maxWidth, constraints.maxHeight);
+              return GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTapUp: (details) =>
+                    _selectBodyRegion(details.localPosition, size),
+                onHorizontalDragEnd: (details) {
+                  if ((details.primaryVelocity ?? 0).abs() < 250) return;
+                  setState(() {
+                    _backView = !_backView;
+                    _selectedRegion =
+                        _backView ? _backRegions.first : _frontRegions.first;
+                  });
+                },
+                child: AnimatedBuilder(
+                  animation: _pulseController,
+                  builder: (ctx, child) {
+                    return CustomPaint(
+                      painter: _AnatomySilhouettePainter(
+                        backView: _backView,
+                        selectedRegion: _selectedRegion,
+                        pulseValue: _pulseController.value,
+                      ),
+                    );
+                  },
+                ),
+              );
+            }),
           ),
           // 3D View Banner Overlay
           Positioned(
@@ -3709,6 +4050,44 @@ class _SymptomCheckerRouteScreenState
         ],
       ),
     );
+  }
+
+  void _selectBodyRegion(Offset position, Size size) {
+    if (size.width <= 0 || size.height <= 0) return;
+    final x = position.dx / size.width;
+    final y = position.dy / size.height;
+    final bool side = x < 0.32 || x > 0.68;
+    String target;
+    if (y < 0.23) {
+      target = side && !_backView
+          ? 'Ear, Nose & Throat'
+          : (_backView ? 'Back of Head' : 'Head & Forehead');
+    } else if (y < 0.34) {
+      target = _backView ? 'Cervical Spine' : 'Neck & Thyroid';
+    } else if (side && y < 0.62) {
+      target = _backView
+          ? 'Upper Back'
+          : (y < 0.52 ? 'Shoulder & Arm' : 'Wrist & Hand');
+    } else if (y < 0.49) {
+      target = _backView ? 'Upper Back' : 'Chest & Heart';
+    } else if (y < 0.61) {
+      target = _backView
+          ? (x < 0.5 ? 'Flank & Kidneys' : 'Thoracic Spine')
+          : (y < 0.55 ? 'Upper Abdomen' : 'Lower Abdomen');
+    } else if (y < 0.71) {
+      target = _backView ? 'Gluteal' : 'Pelvis & Hip';
+    } else if (y < 0.88) {
+      target = _backView ? 'Hamstring & Calf' : 'Knee & Lower Leg';
+    } else {
+      target = _backView ? 'Achilles & Heel' : 'Ankle & Foot';
+    }
+    for (final region in _currentRegionList) {
+      if (region.toLowerCase().contains(target.toLowerCase())) {
+        setState(() => _selectedRegion = region);
+        return;
+      }
+    }
+    setState(() => _selectedRegion = _currentRegionList.first);
   }
 
   Widget _buildDetailedTriageOutput() {
@@ -4257,15 +4636,20 @@ class _AnatomySilhouettePainter extends CustomPainter {
       ..color = const Color(0xFFBAF7F0)
       ..style = PaintingStyle.stroke
       ..strokeWidth = 1.8;
+    final depthPaint = Paint()
+      ..color = const Color(0xFF07152D).withOpacity(0.85)
+      ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 3);
 
     // Head
     final headRect = Rect.fromCircle(center: Offset(cx, cy - 88), radius: 24);
+    canvas.drawOval(headRect.shift(const Offset(5, 4)), depthPaint);
     canvas.drawOval(headRect, bodyPaint);
     canvas.drawOval(headRect, bodyStroke);
 
     // Neck
     final neckRect = RRect.fromRectAndRadius(
         Rect.fromLTWH(cx - 8, cy - 64, 16, 14), const Radius.circular(3));
+    canvas.drawRRect(neckRect.shift(const Offset(4, 4)), depthPaint);
     canvas.drawRRect(neckRect, bodyPaint);
     canvas.drawRRect(neckRect, bodyStroke);
 
@@ -4276,6 +4660,10 @@ class _AnatomySilhouettePainter extends CustomPainter {
       ..lineTo(cx + 28, cy + 20)
       ..lineTo(cx - 28, cy + 20)
       ..close();
+    canvas.save();
+    canvas.translate(5, 4);
+    canvas.drawPath(torsoPath, depthPaint);
+    canvas.restore();
     canvas.drawPath(torsoPath, bodyPaint);
     canvas.drawPath(torsoPath, bodyStroke);
 
@@ -4288,6 +4676,10 @@ class _AnatomySilhouettePainter extends CustomPainter {
       ..lineTo(cx - 44, cy + 10)
       ..lineTo(cx - 30, cy - 40)
       ..close();
+    canvas.save();
+    canvas.translate(4, 4);
+    canvas.drawPath(leftArm, depthPaint);
+    canvas.restore();
     canvas.drawPath(leftArm, bodyPaint);
     canvas.drawPath(leftArm, bodyStroke);
 
@@ -4299,6 +4691,10 @@ class _AnatomySilhouettePainter extends CustomPainter {
       ..lineTo(cx + 44, cy + 10)
       ..lineTo(cx + 30, cy - 40)
       ..close();
+    canvas.save();
+    canvas.translate(4, 4);
+    canvas.drawPath(rightArm, depthPaint);
+    canvas.restore();
     canvas.drawPath(rightArm, bodyPaint);
     canvas.drawPath(rightArm, bodyStroke);
 
@@ -4309,6 +4705,10 @@ class _AnatomySilhouettePainter extends CustomPainter {
       ..lineTo(cx + 22, cy + 42)
       ..lineTo(cx - 22, cy + 42)
       ..close();
+    canvas.save();
+    canvas.translate(5, 4);
+    canvas.drawPath(pelvisPath, depthPaint);
+    canvas.restore();
     canvas.drawPath(pelvisPath, bodyPaint);
     canvas.drawPath(pelvisPath, bodyStroke);
 
@@ -4319,6 +4719,10 @@ class _AnatomySilhouettePainter extends CustomPainter {
       ..lineTo(cx - 12, cy + 110)
       ..lineTo(cx - 20, cy + 110)
       ..close();
+    canvas.save();
+    canvas.translate(4, 3);
+    canvas.drawPath(leftLeg, depthPaint);
+    canvas.restore();
     canvas.drawPath(leftLeg, bodyPaint);
     canvas.drawPath(leftLeg, bodyStroke);
 
@@ -4329,7 +4733,21 @@ class _AnatomySilhouettePainter extends CustomPainter {
       ..lineTo(cx + 20, cy + 110)
       ..lineTo(cx + 12, cy + 110)
       ..close();
+    canvas.save();
+    canvas.translate(4, 3);
+    canvas.drawPath(rightLeg, depthPaint);
+    canvas.restore();
     canvas.drawPath(rightLeg, bodyPaint);
+
+    // A narrow highlight and shaded side give the body a clearer 3D contour.
+    final contourPaint = Paint()
+      ..color = Colors.white.withOpacity(0.30)
+      ..strokeWidth = 2.2
+      ..strokeCap = StrokeCap.round;
+    canvas.drawLine(
+        Offset(cx - 22, cy - 43), Offset(cx - 17, cy + 10), contourPaint);
+    canvas.drawLine(
+        Offset(cx - 15, cy + 54), Offset(cx - 17, cy + 102), contourPaint);
     canvas.drawPath(rightLeg, bodyStroke);
 
     // Spine line on Back View
@@ -4497,7 +4915,6 @@ class _CommunityRouteScreenState extends ConsumerState<CommunityRouteScreen> {
               child: const Text('Cancel')),
           FilledButton(
             onPressed: () async {
-              final userId = ref.read(authProvider).session?.userId ?? '';
               double lat = 12.9716, lng = 77.5946;
               try {
                 final pos = await Geolocator.getCurrentPosition(
@@ -4781,14 +5198,13 @@ class _EmergencyServicesRouteScreenState
     extends ConsumerState<EmergencyServicesRouteScreen> {
   late int _subTab;
   String _hospitalCategory = 'All';
-  String _bloodGroup = 'All';
   String _ambulanceType = 'All';
   String _ngoCategory = 'All';
 
-  double? _lat = 12.9716;
-  double? _lon = 77.5946;
-  double? _mapCenterLat = 12.9716;
-  double? _mapCenterLon = 77.5946;
+  double? _lat;
+  double? _lon;
+  double? _mapCenterLat;
+  double? _mapCenterLon;
   bool _mapWasMoved = false;
   int _mapZoom = 13;
   bool _loadingLocation = true;
@@ -4797,7 +5213,8 @@ class _EmergencyServicesRouteScreenState
   bool _loadingNgos = false;
 
   List<CareFacility> _facilities = [];
-  List<Map<String, dynamic>> _bloodBanks = [];
+  List<CareFacility> _bloodBanks = [];
+  StreamSubscription<Position>? _positionSub;
   List<Map<String, dynamic>> _ngos = [];
   bool _facilitiesLoaded = false;
   bool _bloodBanksLoaded = false;
@@ -4810,28 +5227,81 @@ class _EmergencyServicesRouteScreenState
     _getLocationAndFetch();
   }
 
+  @override
+  void dispose() {
+    _positionSub?.cancel();
+    super.dispose();
+  }
+
   Future<void> _getLocationAndFetch() async {
-    setState(() => _loadingLocation = true);
+    if (mounted) setState(() => _loadingLocation = true);
     try {
-      final permission = await Geolocator.checkPermission();
-      if (permission == LocationPermission.whileInUse ||
-          permission == LocationPermission.always) {
-        final last = await Geolocator.getLastKnownPosition();
-        if (last != null) {
-          _lat = last.latitude;
-          _lon = last.longitude;
-          if (!_mapWasMoved) {
-            _mapCenterLat = _lat;
-            _mapCenterLon = _lon;
-          }
-        }
+      if (!await Geolocator.isLocationServiceEnabled()) {
+        throw StateError('Location services are turned off.');
       }
+      var permission = await Geolocator.checkPermission();
+      if (permission == LocationPermission.denied) {
+        permission = await Geolocator.requestPermission();
+      }
+      if (permission == LocationPermission.denied ||
+          permission == LocationPermission.deniedForever) {
+        throw StateError(
+            'Location permission is needed to find nearby services.');
+      }
+      final position = await Geolocator.getCurrentPosition(
+        locationSettings: const LocationSettings(
+          accuracy: LocationAccuracy.high,
+          timeLimit: Duration(seconds: 12),
+        ),
+      );
+      if (!mounted) return;
+      _applyLivePosition(position, forceRefresh: true);
+      await _positionSub?.cancel();
+      _positionSub = Geolocator.getPositionStream(
+        locationSettings: const LocationSettings(
+          accuracy: LocationAccuracy.high,
+          distanceFilter: 100,
+        ),
+      ).listen(_applyLivePosition, onError: (_) {});
     } catch (_) {
-      // Keep the default Bengaluru coordinates while location is unavailable.
+      if (mounted) {
+        setState(() {
+          _lat = null;
+          _lon = null;
+          _mapCenterLat = null;
+          _mapCenterLon = null;
+          _loadingLocation = false;
+        });
+      }
     }
     if (mounted) setState(() => _loadingLocation = false);
-    unawaited(_refineLocation());
     await _fetchSelectedTab(force: true);
+  }
+
+  void _applyLivePosition(Position position, {bool forceRefresh = false}) {
+    if (!mounted) return;
+    final oldLat = _lat;
+    final oldLon = _lon;
+    final movedMeters = oldLat == null || oldLon == null
+        ? double.infinity
+        : Geolocator.distanceBetween(
+            oldLat, oldLon, position.latitude, position.longitude);
+    setState(() {
+      _lat = position.latitude;
+      _lon = position.longitude;
+      if (!_mapWasMoved || oldLat == null || oldLon == null) {
+        _mapCenterLat = _lat;
+        _mapCenterLon = _lon;
+      }
+      _loadingLocation = false;
+      if (movedMeters >= 250 || forceRefresh) {
+        _facilitiesLoaded = false;
+        _bloodBanksLoaded = false;
+      }
+    });
+    if (movedMeters >= 250 || forceRefresh) {
+      unawaited(_fetchSelectedTab(force: true));
+    }
   }
 
   Future<void> _fetchSelectedTab({bool force = false}) async {
@@ -4848,77 +5318,148 @@ class _EmergencyServicesRouteScreenState
     }
   }
 
-  Future<void> _refineLocation() async {
-    try {
-      var permission = await Geolocator.checkPermission();
-      if (permission == LocationPermission.denied)
-        permission = await Geolocator.requestPermission();
-      if (permission == LocationPermission.denied ||
-          permission == LocationPermission.deniedForever) return;
-      final position = await Geolocator.getCurrentPosition(
-        locationSettings: const LocationSettings(
-            accuracy: LocationAccuracy.high, timeLimit: Duration(seconds: 3)),
-      );
-      if (!mounted ||
-          _lat == null ||
-          _lon == null ||
-          Geolocator.distanceBetween(
-                  _lat!, _lon!, position.latitude, position.longitude) <
-              150) return;
-      setState(() {
-        _lat = position.latitude;
-        _lon = position.longitude;
-        if (!_mapWasMoved) {
-          _mapCenterLat = _lat;
-          _mapCenterLon = _lon;
-        }
-      });
-      if (_subTab == 0) {
-        _facilitiesLoaded = false;
-        unawaited(_fetchFacilities(force: true));
-      }
-    } catch (_) {
-      // Facility lists remain available using the cached or default location.
-    }
-  }
-
   Future<void> _fetchFacilities({bool force = false}) async {
-    if (_lat == null ||
-        _lon == null ||
+    final lat = _lat;
+    final lon = _lon;
+    if (lat == null ||
+        lon == null ||
         _loadingFacilities ||
         (_facilitiesLoaded && !force)) return;
     setState(() => _loadingFacilities = true);
     var succeeded = false;
     try {
-      _facilities = await ref.read(apiProvider).nearbyFacilities(_lat!, _lon!);
-      succeeded = true;
+      List<CareFacility> facilities;
+      try {
+        facilities = await ref.read(apiProvider).nearbyFacilities(lat, lon);
+      } catch (_) {
+        facilities =
+            await ref.read(apiProvider).nearbyFacilitiesDirect(lat, lon);
+      }
+      if (!mounted) return;
+      final stale = _lat == null ||
+          _lon == null ||
+          Geolocator.distanceBetween(lat, lon, _lat!, _lon!) >= 250;
+      if (!stale) {
+        _facilities = facilities;
+        succeeded = true;
+      }
     } catch (_) {
-      // Keep the last results and allow a later refresh to retry.
+      // Keep the last live-location results and allow a later refresh to retry.
+    } finally {
+      if (mounted)
+        setState(() {
+          _loadingFacilities = false;
+          _facilitiesLoaded = succeeded || _facilitiesLoaded;
+        });
     }
-    if (mounted)
-      setState(() {
-        _loadingFacilities = false;
-        _facilitiesLoaded = succeeded || _facilitiesLoaded;
-      });
+    if (mounted &&
+        _lat != null &&
+        _lon != null &&
+        Geolocator.distanceBetween(lat, lon, _lat!, _lon!) >= 250) {
+      unawaited(_fetchFacilities(force: true));
+    }
   }
 
   Future<void> _fetchBloodBanks({bool force = false}) async {
-    if (_loadingBlood || (_bloodBanksLoaded && !force)) return;
+    final lat = _lat;
+    final lon = _lon;
+    if (lat == null ||
+        lon == null ||
+        _loadingBlood ||
+        (_bloodBanksLoaded && !force)) return;
     setState(() => _loadingBlood = true);
     var succeeded = false;
     try {
-      _bloodBanks = await ref
+      final banks = await ref
           .read(apiProvider)
-          .searchBloodBank(bloodType: _bloodGroup == 'All' ? '' : _bloodGroup);
-      succeeded = true;
+          .nearbyBloodBanksDirect(lat, lon, radius: 10000);
+      if (!mounted) return;
+      final stale = _lat == null ||
+          _lon == null ||
+          Geolocator.distanceBetween(lat, lon, _lat!, _lon!) >= 250;
+      if (!stale) {
+        _bloodBanks = banks;
+        succeeded = true;
+      }
     } catch (_) {
-      // Keep the last results and allow a later refresh to retry.
+      // Never substitute donor registrations or guessed facilities.
+    } finally {
+      if (mounted)
+        setState(() {
+          _loadingBlood = false;
+          _bloodBanksLoaded = succeeded || _bloodBanksLoaded;
+        });
     }
-    if (mounted)
-      setState(() {
-        _loadingBlood = false;
-        _bloodBanksLoaded = succeeded || _bloodBanksLoaded;
-      });
+    if (mounted &&
+        _lat != null &&
+        _lon != null &&
+        Geolocator.distanceBetween(lat, lon, _lat!, _lon!) >= 250) {
+      unawaited(_fetchBloodBanks(force: true));
+    }
+  }
+
+  Future<void> _showEmergencyFacility(CareFacility facility) async {
+    final lat = _lat;
+    final lon = _lon;
+    final meters = facility.distanceMeters ??
+        (lat == null || lon == null
+            ? null
+            : haversineMeters(lat, lon, facility.lat, facility.lon));
+    final phone = facility.phone.trim();
+    await showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 8, 20, 24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(facility.name,
+                  style: const TextStyle(
+                      color: Palette.text,
+                      fontSize: 20,
+                      fontWeight: FontWeight.w800)),
+              if (facility.address.isNotEmpty) ...[
+                const SizedBox(height: 6),
+                Text(facility.address,
+                    style: const TextStyle(color: Palette.textDim)),
+              ],
+              const SizedBox(height: 12),
+              Row(children: [
+                const Icon(Icons.near_me_rounded,
+                    color: Palette.blue, size: 18),
+                const SizedBox(width: 8),
+                Text(meters == null
+                    ? 'Distance unavailable'
+                    : '${(meters / 1000).toStringAsFixed(1)} km away'),
+              ]),
+              const SizedBox(height: 8),
+              Row(children: [
+                const Icon(Icons.call_rounded, color: Palette.teal, size: 18),
+                const SizedBox(width: 8),
+                Expanded(
+                    child:
+                        Text(phone.isEmpty ? 'No phone number listed' : phone)),
+                if (phone.isNotEmpty)
+                  IconButton(
+                    onPressed: () {
+                      Navigator.of(ctx).pop();
+                      _dial(phone);
+                    },
+                    icon: const Icon(Icons.call_rounded, color: Palette.teal),
+                  ),
+              ]),
+              const SizedBox(height: 8),
+              Text('Source: ${facility.source}',
+                  style:
+                      const TextStyle(color: Palette.textMuted, fontSize: 11)),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 
   Future<void> _fetchNgos({bool force = false}) async {
@@ -5046,27 +5587,42 @@ class _EmergencyServicesRouteScreenState
                 centerY + _emergencyWorldY(pointLat, zoom) - worldY,
               );
           final userPoint = mapOffset(latitude, longitude);
-          final facilityDots = _facilities.take(30).map((facility) {
+          final mapFacilities = _subTab == 1
+              ? _bloodBanks
+              : (_subTab == 0 ? _facilities : const <CareFacility>[]);
+          final facilityMarkers = mapFacilities.take(40).map((facility) {
             final point = mapOffset(facility.lat, facility.lon);
-            if (point.dx < -10 ||
-                point.dy < -10 ||
-                point.dx > constraints.maxWidth + 10 ||
-                point.dy > height + 10) {
+            if (point.dx < -20 ||
+                point.dy < -20 ||
+                point.dx > constraints.maxWidth + 20 ||
+                point.dy > height + 20) {
               return const SizedBox.shrink();
             }
+            final isBloodBank = _subTab == 1;
+            final color = isBloodBank
+                ? Palette.red
+                : (facility.emergency ? Palette.red : Palette.teal);
             return Positioned(
-              left: point.dx - 6,
-              top: point.dy - 6,
-              child: Container(
-                width: 12,
-                height: 12,
-                decoration: BoxDecoration(
-                  color: facility.emergency ? Palette.red : Palette.teal,
-                  shape: BoxShape.circle,
-                  border: Border.all(color: Colors.white, width: 2),
-                  boxShadow: const [
-                    BoxShadow(color: Colors.black26, blurRadius: 3),
-                  ],
+              left: point.dx - 16,
+              top: point.dy - 28,
+              child: Material(
+                color: color,
+                elevation: 4,
+                shape: const CircleBorder(),
+                child: InkWell(
+                  customBorder: const CircleBorder(),
+                  onTap: () => _showEmergencyFacility(facility),
+                  child: SizedBox(
+                    width: 32,
+                    height: 32,
+                    child: Icon(
+                      isBloodBank
+                          ? Icons.bloodtype_rounded
+                          : Icons.local_hospital_rounded,
+                      color: Colors.white,
+                      size: 19,
+                    ),
+                  ),
                 ),
               ),
             );
@@ -5080,7 +5636,7 @@ class _EmergencyServicesRouteScreenState
                 const Positioned.fill(
                     child: ColoredBox(color: Color(0xFFE8EDF0))),
                 ...tiles,
-                ...facilityDots,
+                ...facilityMarkers,
                 Positioned(
                   left: userPoint.dx - 6,
                   top: userPoint.dy - 6,
@@ -5190,7 +5746,21 @@ class _EmergencyServicesRouteScreenState
                       color: Palette.surfaceHi,
                       borderRadius: BorderRadius.circular(14)),
                   alignment: Alignment.center,
-                  child: const CircularProgressIndicator()),
+                  child: const CircularProgressIndicator())
+            else
+              Container(
+                height: 160,
+                decoration: BoxDecoration(
+                    color: Palette.surfaceHi,
+                    borderRadius: BorderRadius.circular(14)),
+                alignment: Alignment.center,
+                child: const Padding(
+                  padding: EdgeInsets.all(18),
+                  child: Text('Turn on location access to see nearby services.',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(color: Palette.textDim)),
+                ),
+              ),
             const SizedBox(height: 14),
 
             // 4 Sub-Route Tabs
@@ -5282,50 +5852,24 @@ class _EmergencyServicesRouteScreenState
                         if (f.open24x7) 'Open 24/7',
                         f.source
                       ],
-                      phone: f.phone.isNotEmpty ? f.phone : '108',
+                      phone: f.phone,
                       accent: Palette.teal,
-                      onCall: () =>
-                          _dial(f.phone.isNotEmpty ? f.phone : '108')),
+                      onCall: () => _dial(f.phone)),
             ] else if (_subTab == 1) ...[
-              Wrap(spacing: 8, runSpacing: 8, children: [
-                for (final bg in const [
-                  'All',
-                  'A+',
-                  'A-',
-                  'B+',
-                  'B-',
-                  'AB+',
-                  'AB-',
-                  'O+',
-                  'O-'
-                ])
-                  ChoiceChip(
-                      selected: _bloodGroup == bg,
-                      showCheckmark: false,
-                      onSelected: (_) {
-                        setState(() => _bloodGroup = bg);
-                        _fetchBloodBanks(force: true);
-                      },
-                      label: Text('🩸 $bg',
-                          style: TextStyle(
-                              color: _bloodGroup == bg
-                                  ? Palette.red
-                                  : Palette.text,
-                              fontWeight: FontWeight.w700,
-                              fontSize: 12.5)),
-                      selectedColor: Palette.redLight,
-                      backgroundColor: Colors.white,
-                      side: BorderSide(
-                          color: _bloodGroup == bg
-                              ? Palette.red
-                              : Palette.outline)),
-              ]),
+              const Text('Nearby blood banks from OpenStreetMap',
+                  style: TextStyle(color: Palette.textDim, fontSize: 12.5)),
               const SizedBox(height: 12),
               if (_loadingBlood)
                 const Center(
                     child: Padding(
                         padding: EdgeInsets.all(32),
                         child: CircularProgressIndicator()))
+              else if (_lat == null || _lon == null)
+                const GlassCard(
+                    padding: EdgeInsets.all(24),
+                    child: Text(
+                        'Allow live location access to find nearby blood banks.',
+                        style: TextStyle(color: Palette.textDim)))
               else if (_bloodBanks.isEmpty)
                 const GlassCard(
                     padding: EdgeInsets.all(32),
@@ -5333,23 +5877,21 @@ class _EmergencyServicesRouteScreenState
                       Icon(Icons.bloodtype_rounded,
                           size: 40, color: Palette.textMuted),
                       SizedBox(height: 8),
-                      Text('No blood banks found. Pull to refresh.',
+                      Text('No nearby blood banks are listed in OpenStreetMap.',
+                          textAlign: TextAlign.center,
                           style: TextStyle(color: Palette.textDim))
                     ]))
               else
-                for (final bb in _bloodBanks)
+                for (final bank in _bloodBanks)
                   _DirectoryCard(
                       emoji: '🩸',
-                      title: bb['name']?.toString() ?? 'Blood Bank',
-                      subtitle: bb['city']?.toString() ??
-                          bb['address']?.toString() ??
-                          '',
-                      badges: [
-                        if (bb['bloodType'] != null) '${bb['bloodType']}'
-                      ],
-                      phone: bb['phone']?.toString() ?? '108',
+                      title: bank.name,
+                      subtitle:
+                          '${bank.address.isEmpty ? 'Blood bank' : bank.address} • ${((bank.distanceMeters ?? 0) / 1000).toStringAsFixed(1)} km',
+                      badges: const ['OpenStreetMap'],
+                      phone: bank.phone,
                       accent: Palette.red,
-                      onCall: () => _dial(bb['phone']?.toString() ?? '108')),
+                      onCall: () => _dial(bank.phone)),
             ] else if (_subTab == 2) ...[
               Wrap(spacing: 8, runSpacing: 8, children: [
                 for (final t in const [
@@ -6736,7 +7278,7 @@ class _DirectoryCard extends StatelessWidget {
                 ),
                 IconButton.filled(
                   style: IconButton.styleFrom(backgroundColor: accent),
-                  onPressed: onCall,
+                  onPressed: phone.trim().isEmpty ? null : onCall,
                   icon: const Icon(Icons.call_rounded,
                       color: Colors.white, size: 18),
                 ),

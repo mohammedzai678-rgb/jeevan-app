@@ -1,5 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:http/http.dart' as http;
 
@@ -9,11 +11,44 @@ import 'models.dart';
 import 'secure_store.dart';
 
 class ApiException implements Exception {
-  ApiException(this.status, this.message);
+  ApiException(this.status, this.message, {this.offline = false});
   final int status;
   final String message;
+
+  /// True when the request never reached the server (no internet / DNS / timeout).
+  final bool offline;
   @override
   String toString() => message;
+}
+
+/// Turns any thrown object into a short, user-readable sentence.
+String friendlyError(Object error) {
+  if (error is ApiException) return error.message;
+  if (error is TimeoutException) {
+    return 'The server is taking too long to respond. Please try again.';
+  }
+  if (error is SocketException ||
+      error is http.ClientException ||
+      error is HandshakeException) {
+    return 'No internet connection. Check your network and try again.';
+  }
+  final text = error
+      .toString()
+      .replaceFirst(RegExp(r'^(Exception|StateError|Bad state): '), '');
+  return text.length > 220 ? '${text.substring(0, 220)}…' : text;
+}
+
+/// Great-circle distance in whole metres.
+int haversineMeters(double lat1, double lon1, double lat2, double lon2) {
+  const r = 6371000.0;
+  double rad(double d) => d * math.pi / 180;
+  final dLat = rad(lat2 - lat1);
+  final dLon = rad(lon2 - lon1);
+  final a = math.pow(math.sin(dLat / 2), 2) +
+      math.cos(rad(lat1)) *
+          math.cos(rad(lat2)) *
+          math.pow(math.sin(dLon / 2), 2);
+  return (r * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))).round();
 }
 
 /// REST client. One shared keep-alive `http.Client` (connection reuse = no repeated TLS handshakes),
@@ -48,7 +83,45 @@ class ApiClient {
     };
   }
 
+  /// Sends a request. Idempotent calls (GET by default) are retried once after a
+  /// transient failure (network error, timeout, 502/504) so cold-starting or
+  /// briefly unreachable servers don't surface as errors. Network failures are
+  /// reported as a readable [ApiException] with `offline == true`.
   Future<Map<String, dynamic>> _send(String method, String path,
+      {Object? body,
+      Map<String, String>? query,
+      bool retry = true,
+      bool? idempotent,
+      Duration timeout = const Duration(seconds: 15)}) async {
+    final canRetry = idempotent ?? method == 'GET';
+    final attempts = canRetry ? 2 : 1;
+    Object? lastError;
+    for (var attempt = 0; attempt < attempts; attempt++) {
+      try {
+        return await _sendOnce(method, path,
+            body: body, query: query, retry: retry, timeout: timeout);
+      } on ApiException catch (e) {
+        lastError = e;
+        if (e.status != 502 && e.status != 504) rethrow;
+      } on TimeoutException catch (e) {
+        lastError = e;
+      } on SocketException catch (e) {
+        lastError = e;
+      } on HandshakeException catch (e) {
+        lastError = e;
+      } on http.ClientException catch (e) {
+        lastError = e;
+      }
+      if (attempt + 1 < attempts) {
+        await Future<void>.delayed(const Duration(milliseconds: 1500));
+      }
+    }
+    if (lastError is ApiException) throw lastError;
+    throw ApiException(0, friendlyError(lastError ?? 'Request failed'),
+        offline: true);
+  }
+
+  Future<Map<String, dynamic>> _sendOnce(String method, String path,
       {Object? body,
       Map<String, String>? query,
       bool retry = true,
@@ -61,7 +134,7 @@ class ApiClient {
             .timeout(timeout);
     if (res.statusCode == 401 && retry) {
       await _auth.accessToken(force: true);
-      return _send(method, path,
+      return _sendOnce(method, path,
           body: body, query: query, retry: false, timeout: timeout);
     }
     dynamic data;
@@ -72,8 +145,13 @@ class ApiClient {
     }
     if (res.statusCode >= 400) {
       final detail = data is Map ? data['detail'] : null;
-      throw ApiException(res.statusCode,
-          detail is String ? detail : 'Request failed (${res.statusCode})');
+      throw ApiException(
+          res.statusCode,
+          detail is String
+              ? detail
+              : res.statusCode == 502 || res.statusCode == 504
+                  ? 'The server is starting up. Please try again in a moment.'
+                  : 'Request failed (${res.statusCode})');
     }
     return data is Map<String, dynamic> ? data : <String, dynamic>{};
   }
@@ -108,8 +186,12 @@ class ApiClient {
       List<String> allergies = const [],
       List<String> conditions = const [],
       List<String> medications = const [],
-      List<Map<String, dynamic>> contacts = const []}) async {
+      List<Map<String, dynamic>> contacts = const [],
+      String? eventId,
+      String? roomId}) async {
     final r = await _send('POST', '/api/sos', body: {
+      if (eventId != null) 'event_id': eventId,
+      if (roomId != null) 'room_id': roomId,
       if (lat != null && lng != null) 'lat': lat,
       if (lat != null && lng != null) 'lng': lng,
       'notes': notes,
@@ -134,7 +216,9 @@ class ApiClient {
   Future<List<CareFacility>> nearbyFacilities(double lat, double lon,
       {int radius = 7000}) async {
     final r = await _send('POST', '/api/emergency-route/facilities',
-        body: {'lat': lat, 'lon': lon, 'radius': radius});
+        body: {'lat': lat, 'lon': lon, 'radius': radius},
+        idempotent: true,
+        timeout: const Duration(seconds: 20));
     return ((r['facilities'] as List?) ?? const [])
         .whereType<Map>()
         .map((e) => CareFacility.fromJson(e.cast<String, dynamic>()))
@@ -147,18 +231,179 @@ class ApiClient {
     required double destLat,
     required double destLon,
   }) async {
-    final r = await _send('POST', '/api/emergency-route/route', body: {
-      'origin_lat': originLat,
-      'origin_lon': originLon,
-      'dest_lat': destLat,
-      'dest_lon': destLon,
-    });
+    final r = await _send('POST', '/api/emergency-route/route',
+        body: {
+          'origin_lat': originLat,
+          'origin_lon': originLon,
+          'dest_lat': destLat,
+          'dest_lon': destLon,
+        },
+        idempotent: true);
     return EmergencyRouteInfo.fromJson(r);
+  }
+
+  /// Fallback used when the backend can't return facilities: asks the public
+  /// OpenStreetMap Overpass service directly from the phone.
+  Future<List<CareFacility>> nearbyFacilitiesDirect(double lat, double lon,
+      {int radius = 7000}) async {
+    final query = '[out:json][timeout:12];('
+        'node["amenity"~"hospital|clinic"](around:$radius,$lat,$lon);'
+        'way["amenity"~"hospital|clinic"](around:$radius,$lat,$lon);'
+        ');out center tags 40;';
+    Object? lastError;
+    for (final endpoint in const [
+      'https://overpass-api.de/api/interpreter',
+      'https://overpass.kumi.systems/api/interpreter',
+    ]) {
+      try {
+        final res = await _http.post(Uri.parse(endpoint),
+            headers: const {'User-Agent': 'JeevanCare/1.0'},
+            body: {'data': query}).timeout(const Duration(seconds: 15));
+        if (res.statusCode >= 400) {
+          lastError = ApiException(
+              res.statusCode, 'OpenStreetMap facility search is unavailable.');
+          continue;
+        }
+        final data = jsonDecode(utf8.decode(res.bodyBytes));
+        final elements = (data is Map ? data['elements'] : null) as List? ?? [];
+        final out = <CareFacility>[];
+        final seen = <String>{};
+        for (final el in elements.whereType<Map>()) {
+          final center = el['center'] is Map ? el['center'] as Map : const {};
+          final elat = (el['lat'] ?? center['lat']);
+          final elon = (el['lon'] ?? center['lon']);
+          if (elat is! num || elon is! num) continue;
+          final tags = el['tags'] is Map
+              ? (el['tags'] as Map).cast<String, dynamic>()
+              : <String, dynamic>{};
+          final name =
+              '${tags['name'] ?? tags['name:en'] ?? tags['operator'] ?? ''}'
+                  .trim();
+          if (name.isEmpty) continue;
+          final key = '${name.toLowerCase()}-${elat.toStringAsFixed(4)}';
+          if (!seen.add(key)) continue;
+          final street = [tags['addr:street'], tags['addr:city']]
+              .where((v) => v != null && '$v'.isNotEmpty)
+              .join(', ');
+          out.add(CareFacility(
+            id: 'osm-${el['type'] ?? 'n'}-${el['id'] ?? out.length}',
+            name: name,
+            lat: elat.toDouble(),
+            lon: elon.toDouble(),
+            type: '${tags['amenity'] ?? 'hospital'}',
+            source: 'openstreetmap',
+            address: street,
+            phone: '${tags['phone'] ?? tags['contact:phone'] ?? ''}',
+            open24x7: tags['opening_hours'] == '24/7',
+            emergency: tags['emergency'] != null ||
+                tags['amenity'] == 'hospital' ||
+                name.toLowerCase().contains('emergency'),
+            distanceMeters:
+                haversineMeters(lat, lon, elat.toDouble(), elon.toDouble()),
+          ));
+        }
+        out.sort((a, b) => (a.distanceMeters ?? 1 << 30)
+            .compareTo(b.distanceMeters ?? 1 << 30));
+        if (out.isNotEmpty) return out.take(15).toList();
+      } catch (e) {
+        lastError = e;
+      }
+    }
+    throw ApiException(
+        0,
+        lastError == null
+            ? 'No hospitals or clinics found nearby.'
+            : friendlyError(lastError),
+        offline: lastError != null);
+  }
+
+  /// Find real blood-bank map features around the live GPS position.
+  /// Donor-registration records are never used as facility listings.
+  Future<List<CareFacility>> nearbyBloodBanksDirect(double lat, double lon,
+      {int radius = 10000}) async {
+    final query = '[out:json][timeout:15];('
+        'node["amenity"="blood_bank"](around:$radius,$lat,$lon);'
+        'way["amenity"="blood_bank"](around:$radius,$lat,$lon);'
+        'relation["amenity"="blood_bank"](around:$radius,$lat,$lon);'
+        'node["healthcare"="blood_bank"](around:$radius,$lat,$lon);'
+        'way["healthcare"="blood_bank"](around:$radius,$lat,$lon);'
+        'node["blood_bank"="yes"](around:$radius,$lat,$lon);'
+        'way["blood_bank"="yes"](around:$radius,$lat,$lon);'
+        ');out center tags 60;';
+    Object? lastError;
+    for (final endpoint in const [
+      'https://overpass-api.de/api/interpreter',
+      'https://overpass.kumi.systems/api/interpreter',
+    ]) {
+      try {
+        final res = await _http.post(Uri.parse(endpoint),
+            headers: const {'User-Agent': 'JeevanCare/1.0'},
+            body: {'data': query}).timeout(const Duration(seconds: 18));
+        if (res.statusCode >= 400) {
+          lastError = ApiException(
+              res.statusCode, 'OpenStreetMap blood-bank search is unavailable.');
+          continue;
+        }
+        final data = jsonDecode(utf8.decode(res.bodyBytes));
+        final elements = (data is Map ? data['elements'] : null) as List? ?? [];
+        final out = <CareFacility>[];
+        final seen = <String>{};
+        for (final element in elements.whereType<Map>()) {
+          final center =
+              element['center'] is Map ? element['center'] as Map : const {};
+          final elat = element['lat'] ?? center['lat'];
+          final elon = element['lon'] ?? center['lon'];
+          if (elat is! num || elon is! num) continue;
+          final tags = element['tags'] is Map
+              ? (element['tags'] as Map).cast<String, dynamic>()
+              : <String, dynamic>{};
+          final name =
+              '${tags['name'] ?? tags['name:en'] ?? tags['operator'] ?? ''}'
+                  .trim();
+          if (name.isEmpty) continue;
+          final key =
+              '${name.toLowerCase()}-${elat.toStringAsFixed(4)}-${elon.toStringAsFixed(4)}';
+          if (!seen.add(key)) continue;
+          final address = [
+            tags['addr:housenumber'],
+            tags['addr:street'],
+            tags['addr:city'],
+          ]
+              .where((value) => value != null && '$value'.trim().isNotEmpty)
+              .join(' ');
+          out.add(CareFacility(
+            id: 'osm-${element['type'] ?? 'node'}-${element['id'] ?? out.length}',
+            name: name,
+            lat: elat.toDouble(),
+            lon: elon.toDouble(),
+            type: 'blood_bank',
+            source: 'openstreetmap',
+            address: address,
+            phone:
+                '${tags['phone'] ?? tags['contact:phone'] ?? tags['contact:mobile'] ?? ''}'
+                    .trim(),
+            distanceMeters:
+                haversineMeters(lat, lon, elat.toDouble(), elon.toDouble()),
+          ));
+        }
+        out.sort((a, b) => (a.distanceMeters ?? 1 << 30)
+            .compareTo(b.distanceMeters ?? 1 << 30));
+        return out;
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    if (lastError != null) {
+      throw ApiException(0, friendlyError(lastError), offline: true);
+    }
+    return const [];
   }
 
   Future<RtcSession> createRtcChannel(String channelId) async {
     final r = await _send('POST', '/api/rtc/create-channel',
-        body: {'channelId': channelId, 'role': 'publisher'});
+        body: {'channelId': channelId, 'role': 'publisher'},
+        idempotent: true,
+        timeout: const Duration(seconds: 20));
     return RtcSession.fromJson(r);
   }
 
@@ -247,38 +492,15 @@ class ApiClient {
   Future<Map<String, dynamic>> systemFeatures() =>
       _send('GET', '/api/system/features');
   Future<Map<String, dynamic>> weatherRadar(
-          {double lat = 12.9716, double lon = 77.5946}) =>
+          {required double lat, required double lon}) =>
       _send('GET', '/api/weather/radar', query: {'lat': '$lat', 'lon': '$lon'});
   Future<Map<String, dynamic>> disasterRiskScore(
-          {double lat = 12.9716, double lng = 77.5946}) =>
+          {required double lat, required double lng}) =>
       _send('GET', '/api/risk-score', query: {'lat': '$lat', 'lng': '$lng'});
 
   Future<Map<String, dynamic>> fdaInteractions(String drug1, String drug2) =>
       _send('GET', '/api/fda/interactions',
           query: {'drug1': drug1, 'drug2': drug2});
-
-  Future<List<Map<String, dynamic>>> searchBloodBank(
-      {String bloodType = '', String city = ''}) async {
-    final r = await _send('GET', '/api/blood-bank/search',
-        query: {'bloodType': bloodType, 'city': city});
-    return ((r['donors'] as List?) ?? const [])
-        .whereType<Map>()
-        .map((e) => e.cast<String, dynamic>())
-        .toList();
-  }
-
-  Future<Map<String, dynamic>> registerBloodDonor({
-    required String name,
-    required String bloodType,
-    required String city,
-    String? phone,
-  }) =>
-      _send('POST', '/api/blood-bank/register', body: {
-        'name': name,
-        'bloodType': bloodType,
-        'city': city,
-        if (phone != null && phone.isNotEmpty) 'phone': phone,
-      });
 
   Future<List<Map<String, dynamic>>> listNgos({String category = 'all'}) async {
     final r = await _send('GET', '/api/ngo', query: {'category': category});
@@ -602,7 +824,7 @@ class ApiClient {
       'eventId': eventId,
       'roomId': roomId,
       'userName': userName,
-      if (bg != null && bg.isNotEmpty && bg.toLowerCase() != 'not specified')
+      if (bg.isNotEmpty && bg.toLowerCase() != 'not specified')
         'bloodGroup': bg,
       if (medical.isNotEmpty) 'medicalDetails': medical,
       if (medSummary.trim().isNotEmpty) 'medicalSummary': medSummary,

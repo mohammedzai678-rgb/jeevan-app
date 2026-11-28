@@ -187,16 +187,84 @@ def test_tomtom_route_and_traffic_endpoints(client):
 
 
 def test_walking_stick_and_geofence(client):
-    assert client.get("/api/stick/status").status_code == 200
-    assert client.post("/api/stick/geofence", json={"enabled": True, "center_lat": 12.9716, "center_lng": 77.5946, "radius_m": 200}).status_code == 200
+    headers = auth(USER_A)
+    paired = client.post(
+        "/api/devices/pair",
+        json={"device_id": "esp32_walking_stick_01"},
+        headers=headers,
+    )
+    assert paired.status_code == 200
+    assert client.get("/api/stick/status", headers=headers).status_code == 200
+    assert client.post(
+        "/api/stick/geofence",
+        json={"enabled": True, "center_lat": 12.9716, "center_lng": 77.5946, "radius_m": 200},
+        headers=headers,
+    ).status_code == 200
     # Simulate stick inside geofence
-    sim1 = client.post("/api/stick/simulate", json={"left_cm": 45, "front_cm": 120, "right_cm": 80, "lat": 12.9716, "lng": 77.5946})
+    sim1 = client.post(
+        "/api/stick/simulate",
+        json={"left_cm": 45, "front_cm": 120, "right_cm": 80, "lat": 12.9716, "lng": 77.5946},
+        headers=headers,
+    )
     assert sim1.status_code == 200 and sim1.json()["geofence_status"] == "safe"
     # Simulate stick breaching geofence (~2km away)
-    sim2 = client.post("/api/stick/simulate", json={"left_cm": 15, "front_cm": 3, "right_cm": 90, "lat": 12.9900, "lng": 77.6100, "message": "Obstacle ahead"})
+    sim2 = client.post(
+        "/api/stick/simulate",
+        json={"left_cm": 15, "front_cm": 3, "right_cm": 90, "lat": 12.9900, "lng": 77.6100, "message": "Obstacle ahead"},
+        headers=headers,
+    )
     assert sim2.status_code == 200 and sim2.json()["geofence_status"] == "breached"
     assert sim2.json()["data"]["front_contact"] is True
-    assert len(client.get("/api/stick/events").json()["events"]) >= 1
+    assert len(client.get("/api/stick/events", headers=headers).json()["events"]) >= 1
+
+
+def test_stick_guidance_names_blocked_side_and_only_routes_to_clear_side():
+    from app.routers.stick import _apply_obstacle_guidance
+
+    cases = [
+        (
+            {"left_cm": 25, "front_cm": -1, "right_cm": -1},
+            "right",
+            "Obstacle on your left. Go right.",
+            "right",
+        ),
+        (
+            {"left_cm": -1, "front_cm": -1, "right_cm": 25},
+            "left",
+            "Obstacle on your right. Go left.",
+            "left",
+        ),
+        (
+            {"left_cm": 40, "front_cm": 25, "right_cm": -1},
+            "right",
+            "Stop. Obstacle close ahead and on your left. Move right.",
+            "right",
+        ),
+        (
+            {"left_cm": 30, "front_cm": 40, "right_cm": 30},
+            "stop",
+            "Stop. Turn back slowly.",
+            "hazard",
+        ),
+        (
+            {"left_cm": 200, "front_cm": 65, "right_cm": 120},
+            "left",
+            "Obstacle ahead. Go left.",
+            "left",
+        ),
+    ]
+
+    for readings, direction, prompt, turn_light in cases:
+        telemetry = {
+            **readings,
+            "left_contact": False,
+            "front_contact": False,
+            "right_contact": False,
+        }
+        _apply_obstacle_guidance(telemetry)
+        assert telemetry["recommended_direction"] == direction
+        assert telemetry["voice_prompt"] == prompt
+        assert telemetry["turn_light"] == turn_light
 
 
 def test_ecosystem_features_fda_weather_blood_ngo_abdm_meds_ai(client):
@@ -252,10 +320,15 @@ def test_ecosystem_features_fda_weather_blood_ngo_abdm_meds_ai(client):
     assert len(client.get("/api/medications", headers=auth(USER_A)).json()["medications"]) == 1
     assert client.delete(f"/api/medications/{med['medication']['id']}", headers=auth(USER_A)).status_code == 200
 
-    # AI Clinical suite endpoints (Symptom Checker, MediScan, Medicine Analyzer, Wellbeing)
-    for ep in ("/api/gemini/symptom-check", "/api/gemini/mediscan", "/api/gemini/medicine-ingredients", "/api/gemini/wellbeing"):
+    # These endpoints have local fallbacks and work without a Gemini API key.
+    for ep in ("/api/gemini/symptom-check", "/api/gemini/medicine-ingredients"):
         res = client.post(ep, json={"text": "severe burn on hand, how to treat with paracetamol"}, headers=auth(USER_A))
         assert res.status_code == 200 and res.json()["response"]
+
+    # Image and companion analysis correctly report unavailable until configured.
+    for ep in ("/api/gemini/mediscan", "/api/gemini/wellbeing"):
+        res = client.post(ep, json={"text": "severe burn on hand"}, headers=auth(USER_A))
+        assert res.status_code == 503
 
 
 def test_vitawatch_and_device_parity_routes(client):
@@ -350,6 +423,8 @@ def test_notifications_and_emergency_delivery_routes(client):
 
 
 def test_complete_11_endpoint_gemini_clinical_and_medikiosk_suite(client):
+    if not client.app.state.ctx.settings.gemini_api_key:
+        pytest.skip("GEMINI_API_KEY is not configured for model-backed endpoint tests")
     h = auth(USER_A)
 
     # 1. Triage

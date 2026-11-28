@@ -34,11 +34,9 @@
  *
  *  BEHAVIOUR
  *  ---------
- *  - Dark  (LDR below threshold - hysteresis): LED ON,
- *      "The room is dark. Turning on the light. Please be cautious."
- *  - Bright (LDR above threshold + hysteresis): LED OFF,
- *      "Light has come back. Turning off the light."
- *  - Obstacles: "Obstacle on your right. Take left.", "Obstacle ahead. Take right." ...
+ *  - Dark  (LDR below threshold): LED ON; the phone says "Light on."
+ *  - Bright (LDR at/above threshold): LED OFF; the phone says "No light."
+ *  - Obstacles are identified by zone; combined front/side hazards name both.
  *  - Echo lost right after being very close: "You are touching something ..."
  *  Sensor readings are sent to the phone over Bluetooth Low Energy. The phone
  *  app speaks obstacle directions and can relay readings to the cloud.
@@ -81,6 +79,7 @@ struct UltraSensor {
   uint32_t lastValidMs;
   uint8_t noEchoStreak;
   bool contact;          // touching something
+  bool obstacle;         // hysteresis-filtered warning zone state
 };
 
 UltraSensor sensors[3] = {
@@ -107,12 +106,16 @@ const Guidance G_FRONT_NEAR_LEFT    = {"front_near_take_left",  "Stop. Obstacle 
 const Guidance G_FRONT_NEAR_RIGHT   = {"front_near_take_right", "Stop. Obstacle very close ahead. Take right.", 3};
 const Guidance G_FRONT_TAKE_LEFT    = {"front_take_left",       "Obstacle ahead. Take left.", 2};
 const Guidance G_FRONT_TAKE_RIGHT   = {"front_take_right",      "Obstacle ahead. Take right.", 2};
+const Guidance G_FRONT_LEFT_RIGHT   = {"front_left_take_right", "Obstacle ahead and on your left. Go right.", 2};
+const Guidance G_FRONT_RIGHT_LEFT   = {"front_right_take_left", "Obstacle ahead and on your right. Go left.", 2};
+const Guidance G_FRONT_LEFT_NEAR    = {"front_left_near_right", "Stop. Obstacle close ahead and on your left. Move right.", 3};
+const Guidance G_FRONT_RIGHT_NEAR   = {"front_right_near_left", "Stop. Obstacle close ahead and on your right. Move left.", 3};
 const Guidance G_NARROW             = {"narrow_path",           "Obstacles on both sides. Walk straight carefully.", 2};
 const Guidance G_RIGHT_TAKE_LEFT    = {"right_take_left",       "Obstacle on your right. Take left.", 2};
 const Guidance G_LEFT_TAKE_RIGHT    = {"left_take_right",       "Obstacle on your left. Take right.", 2};
 
 const char* MSG_LIGHT_ON  = "Light on.";
-const char* MSG_LIGHT_OFF = "Light off.";
+const char* MSG_LIGHT_OFF = "No light.";
 
 TurnSignal turnSignalForGuidance(const Guidance* guidance) {
   if (!guidance) return TURN_OFF;
@@ -121,11 +124,13 @@ TurnSignal turnSignalForGuidance(const Guidance* guidance) {
     return TURN_HAZARD;
   }
   if (strcmp(code, "contact_left") == 0 || strcmp(code, "left_take_right") == 0 ||
-      strcmp(code, "front_near_take_right") == 0 || strcmp(code, "front_take_right") == 0) {
+      strcmp(code, "front_near_take_right") == 0 || strcmp(code, "front_take_right") == 0 ||
+      strcmp(code, "front_left_take_right") == 0 || strcmp(code, "front_left_near_right") == 0) {
     return TURN_RIGHT;
   }
   if (strcmp(code, "contact_right") == 0 || strcmp(code, "right_take_left") == 0 ||
-      strcmp(code, "front_near_take_left") == 0 || strcmp(code, "front_take_left") == 0) {
+      strcmp(code, "front_near_take_left") == 0 || strcmp(code, "front_take_left") == 0 ||
+      strcmp(code, "front_right_take_left") == 0 || strcmp(code, "front_right_near_left") == 0) {
     return TURN_LEFT;
   }
   return TURN_OFF;
@@ -160,6 +165,7 @@ BLECharacteristic* stickBleEventChar = nullptr;
 portMUX_TYPE stickBleMux = portMUX_INITIALIZER_UNLOCKED;
 volatile bool stickBleConnected = false;
 volatile bool stickBleTestRequested = false;
+volatile uint32_t stickBleConnectedAtMs = 0;
 uint32_t lastStickBleNotifyMs = 0;
 bool stickTurnTestActive = false;
 uint32_t stickTurnTestUntilMs = 0;
@@ -205,6 +211,7 @@ class StickBleServerCallbacks : public BLEServerCallbacks {
   void onConnect(BLEServer*) override {
     portENTER_CRITICAL(&stickBleMux);
     stickBleConnected = true;
+    stickBleConnectedAtMs = millis();
     portEXIT_CRITICAL(&stickBleMux);
     Serial.println("[BLE] Phone connected to walking stick");
   }
@@ -212,6 +219,7 @@ class StickBleServerCallbacks : public BLEServerCallbacks {
   void onDisconnect(BLEServer* server) override {
     portENTER_CRITICAL(&stickBleMux);
     stickBleConnected = false;
+    stickBleConnectedAtMs = 0;
     portEXIT_CRITICAL(&stickBleMux);
     Serial.println("[BLE] Phone disconnected; restarting advertising");
     delay(20);
@@ -284,7 +292,14 @@ const char* directionForTelemetry(const Telemetry& snapshot) {
 }
 
 void notifyStickBle(uint32_t now) {
-  if (!stickBleIsConnected() || stickBleTelemetryChar == nullptr ||
+  bool connected;
+  uint32_t connectedAtMs;
+  portENTER_CRITICAL(&stickBleMux);
+  connected = stickBleConnected;
+  connectedAtMs = stickBleConnectedAtMs;
+  portEXIT_CRITICAL(&stickBleMux);
+  if (!connected || stickBleTelemetryChar == nullptr ||
+      now - connectedAtMs < BLE_NOTIFY_WARMUP_MS ||
       now - lastStickBleNotifyMs < BLE_NOTIFY_INTERVAL_MS) return;
   lastStickBleNotifyMs = now;
 
@@ -304,13 +319,17 @@ void notifyStickBle(uint32_t now) {
       snapshot.leftContact ? "true" : "false",
       snapshot.frontContact ? "true" : "false",
       snapshot.rightContact ? "true" : "false",
+      snapshot.guidance,
+      directionForTelemetry(snapshot),
+      snapshot.turnLight,
       snapshot.ldrRaw, snapshot.ldrAvg, snapshot.threshold, snapshot.hysteresis,
       snapshot.lightOn ? "true" : "false", (unsigned long)(millis() / 1000));
 
   // MTU 100 allows at most 97 bytes per notification. Send one JSON line in
   // small ordered chunks; the phone app reassembles the line before decoding.
   const size_t payloadLength = strlen(payload);
-  const size_t chunkSize = 90;
+  // Stay within the default ATT MTU even before the phone negotiates a larger one.
+  const size_t chunkSize = 20;
   for (size_t offset = 0; offset < payloadLength; offset += chunkSize) {
     const size_t count = (payloadLength - offset < chunkSize)
         ? payloadLength - offset : chunkSize;
@@ -494,12 +513,18 @@ void updateSensor(UltraSensor& s, uint32_t now) {
     s.lastValidCm = s.distanceCm;
     s.lastValidMs = now;
     s.contact = (s.distanceCm <= CONTACT_CM);
+    if (s.contact || s.distanceCm <= OBSTACLE_WARN_CM) {
+      s.obstacle = true;
+    } else if (s.distanceCm >= OBSTACLE_CLEAR_CM) {
+      s.obstacle = false;
+    }
   } else if (st == ECHO_CLEAR) {
     s.noEchoStreak = 0;
     resetHistory(s);
     s.distanceCm = -1;
     s.lastValidCm = -1;
     s.contact = false;
+    s.obstacle = false;
   } else {
     // No echo received (either open space > 4m or loose wire)
     // Only flag contact if an object was physically closer than 5 cm right before
@@ -508,16 +533,18 @@ void updateSensor(UltraSensor& s, uint32_t now) {
     if (wasVeryClose && s.noEchoStreak < 6) {
       s.contact = true;
       s.distanceCm = 0;
+      s.obstacle = true;
     } else {
       s.contact = false;
       s.distanceCm = -1;                         // clear path
+      s.obstacle = false;
       resetHistory(s);
     }
   }
 }
 
 bool isBlocked(const UltraSensor& s) {
-  return s.contact || (s.distanceCm >= 0 && s.distanceCm <= OBSTACLE_WARN_CM);
+  return s.contact || s.obstacle;
 }
 
 float freeSpace(const UltraSensor& s) {
@@ -527,21 +554,21 @@ float freeSpace(const UltraSensor& s) {
 }
 
 const Guidance* decideGuidance() {
-  if (sFront.contact) return &G_CONTACT_FRONT;
-  if (sLeft.contact)  return &G_CONTACT_LEFT;
-  if (sRight.contact) return &G_CONTACT_RIGHT;
-
   bool l = isBlocked(sLeft), f = isBlocked(sFront), r = isBlocked(sRight);
+  if (f && l && r) return &G_BLOCKED_ALL;
+
   if (f) {
     bool near = sFront.distanceCm <= OBSTACLE_NEAR_CM;
-    if (l && r) return &G_BLOCKED_ALL;
-    bool goLeft = r ? true : l ? false : (freeSpace(sLeft) >= freeSpace(sRight));
+    if (l && !r) return near ? &G_FRONT_LEFT_NEAR : &G_FRONT_LEFT_RIGHT;
+    if (r && !l) return near ? &G_FRONT_RIGHT_NEAR : &G_FRONT_RIGHT_LEFT;
+    if (sFront.contact) return &G_CONTACT_FRONT;
+    bool goLeft = freeSpace(sLeft) >= freeSpace(sRight);
     if (goLeft) return near ? &G_FRONT_NEAR_LEFT : &G_FRONT_TAKE_LEFT;
     return near ? &G_FRONT_NEAR_RIGHT : &G_FRONT_TAKE_RIGHT;
   }
   if (l && r) return &G_NARROW;
-  if (r) return &G_RIGHT_TAKE_LEFT;
-  if (l) return &G_LEFT_TAKE_RIGHT;
+  if (r) return sRight.contact ? &G_CONTACT_RIGHT : &G_RIGHT_TAKE_LEFT;
+  if (l) return sLeft.contact ? &G_CONTACT_LEFT : &G_LEFT_TAKE_RIGHT;
   return &G_CLEAR;
 }
 

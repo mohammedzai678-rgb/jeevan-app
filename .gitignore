@@ -14,6 +14,7 @@ venv/
 # Flutter / Android build outputs
 mobile/.dart_tool/
 mobile/build/
+mobile/android/build/
 firmware/**/build/
 mobile/.flutter-plugins
 mobile/.flutter-plugins-dependencies

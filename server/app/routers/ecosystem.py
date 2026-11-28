@@ -12,7 +12,7 @@ from __future__ import annotations
 import base64
 import io
 import json
-import random
+import logging
 import re
 import time
 import uuid
@@ -31,32 +31,11 @@ from ..rag import llm
 from ..security import User, current_user
 
 router = APIRouter(tags=["ecosystem"])
+log = logging.getLogger("jeevan.ecosystem")
 
-# ── In-memory fallback stores (used when Supabase is unconfigured or table doesn't exist) ────────
-_DONORS: list[dict[str, Any]] = [
-    {"id": "1", "name": "Arjun Mehta", "bloodType": "O+", "city": "Mumbai", "phone": "+919876543210", "available": True, "units": 2, "lastDonated": "2025-11-15"},
-    {"id": "2", "name": "Priya Sharma", "bloodType": "A+", "city": "Delhi", "phone": "+918765432109", "available": True, "units": 1, "lastDonated": "2026-01-08"},
-    {"id": "3", "name": "Ravi Kumar", "bloodType": "B+", "city": "Bangalore", "phone": "+917654321098", "available": True, "units": 3, "lastDonated": "2025-09-20"},
-    {"id": "4", "name": "Sneha Iyer", "bloodType": "AB+", "city": "Chennai", "phone": "+919123456780", "available": False, "units": 0, "lastDonated": "2026-02-14"},
-    {"id": "5", "name": "Vikram Nair", "bloodType": "O-", "city": "Bangalore", "phone": "+916543210987", "available": True, "units": 2, "lastDonated": "2025-12-01"},
-    {"id": "6", "name": "Anjali Patel", "bloodType": "A-", "city": "Ahmedabad", "phone": "+915432109876", "available": True, "units": 1, "lastDonated": "2026-01-20"},
-    {"id": "7", "name": "Mohammed Zain", "bloodType": "B-", "city": "Hyderabad", "phone": "+914321098765", "available": True, "units": 2, "lastDonated": "2025-10-10"},
-]
-
-_NGOS: list[dict[str, Any]] = [
-    {"id": "1", "name": "NDRF India", "category": "disaster-relief", "description": "National Disaster Response Force — India's premier emergency response organisation.", "phone": "011-24363260", "email": "ndrf@nic.in", "website": "https://ndrf.gov.in", "verified": True, "location": "New Delhi"},
-    {"id": "2", "name": "iCall – TISS", "category": "mental-health", "description": "Free mental health counselling offered by Tata Institute of Social Sciences.", "phone": "9152987821", "email": "icall@tiss.edu", "website": "https://icallhelpline.org", "verified": True, "location": "Mumbai"},
-    {"id": "3", "name": "Akshaya Patra", "category": "food-shelter", "description": "Emergency food relief and community kitchens across India.", "phone": "080-30143400", "email": "info@akshayapatra.org", "website": "https://akshayapatra.org", "verified": True, "location": "Bangalore"},
-    {"id": "4", "name": "CRY India", "category": "child-welfare", "description": "Child Rights and You — child protection, health and emergency support.", "phone": "1800-103-7000", "email": "cry@cry.org", "website": "https://cry.org", "verified": True, "location": "Mumbai"},
-    {"id": "5", "name": "Médecins Sans Frontières India", "category": "medical-aid", "description": "Doctors Without Borders providing urgent medical humanitarian assistance.", "phone": "011-49358000", "email": "office-india@msf.org", "website": "https://msfindia.in", "verified": True, "location": "New Delhi"},
-    {"id": "6", "name": "GiveIndia Relief", "category": "disaster-relief", "description": "Verified disaster relief operations and emergency aid network.", "phone": "1800-103-4244", "email": "help@giveindia.org", "website": "https://giveindia.org", "verified": True, "location": "Bangalore"},
-    {"id": "7", "name": "Vandrevala Foundation", "category": "mental-health", "description": "24/7 free mental health helpline — crisis intervention and psychiatric support.", "phone": "1860-2662-345", "email": "info@vandrevalafoundation.com", "website": "https://vandrevalafoundation.com", "verified": True, "location": "Mumbai"},
-    {"id": "8", "name": "Goonj", "category": "food-shelter", "description": "Disaster relief material, shelter kits and rural emergency aid.", "phone": "011-26972351", "email": "mail@goonj.org", "website": "https://goonj.org", "verified": True, "location": "New Delhi"},
-]
-
+# ── In-memory stores for user-submitted data when persistence is unavailable ─────────────────────
 _SUMMARIES_MEM: dict[str, dict[str, Any]] = {}
 _MEDICATIONS_MEM: dict[str, list[dict[str, Any]]] = {}
-_ABHA_MEM: dict[str, str] = {}
 _VITALS_MEM: dict[str, list[dict[str, Any]]] = {}
 _SOS_SAFE_MEM: dict[str, dict[str, Any]] = {}
 _RLHF_MEM: dict[str, dict[str, Any]] = {}
@@ -101,21 +80,11 @@ async def system_features(request: Request) -> dict[str, Any]:
 
 # ── 2. OpenWeatherMap Radar & Disaster Risk Score ───────────────────────────────────────────────
 @router.get("/api/weather/radar")
-async def weather_radar(request: Request, lat: float = 12.9716, lon: float = 77.5946, type: str = "precipitation_new") -> dict[str, Any]:
+async def weather_radar(request: Request, lat: float, lon: float, type: str = "precipitation_new") -> dict[str, Any]:
     ctx = get_ctx(request)
     key = ctx.settings.openweather_key
     if not key:
-        return {
-            "tileUrl": None,
-            "source": "simulated",
-            "current": {
-                "name": "Local Area",
-                "main": {"temp": 27.5, "humidity": 62, "feels_like": 28.4},
-                "wind": {"speed": 3.4},
-                "weather": [{"main": "Clouds", "description": "scattered clouds"}],
-            },
-            "message": "Set OPENWEATHER_KEY in .env for live radar tiles; showing baseline weather.",
-        }
+        raise HTTPException(503, "OpenWeather is not configured. Live weather data is unavailable.")
     tile_url = f"https://tile.openweathermap.org/map/{type}/{{z}}/{{x}}/{{y}}.png?appid={key}"
     resp = await ctx.http.get(
         "https://api.openweathermap.org/data/2.5/weather",
@@ -128,51 +97,60 @@ async def weather_radar(request: Request, lat: float = 12.9716, lon: float = 77.
 
 
 @router.get("/api/risk-score")
-async def risk_score(request: Request, lat: float = 12.9716, lng: float = 77.5946) -> dict[str, Any]:
+async def risk_score(request: Request, lat: float, lng: float) -> dict[str, Any]:
     ctx = get_ctx(request)
     key = ctx.settings.openweather_key
-    temp, humidity, wind, rain1h, rain3h = 28.0, 58.0, 3.2, 0.0, 0.0
-    weather_desc = "clear sky"
-    source = "baseline_heuristic"
+    if not key:
+        raise HTTPException(503, "OpenWeather is not configured. Disaster risk is unavailable.")
+    try:
+        resp = await ctx.http.get(
+            "https://api.openweathermap.org/data/2.5/weather",
+            params={"lat": lat, "lon": lng, "appid": key, "units": "metric"},
+            timeout=6.0,
+        )
+        if resp.status_code >= 400:
+            raise HTTPException(502, "OpenWeather lookup failed. Disaster risk is unavailable.")
+        d = resp.json()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        log.warning("OpenWeather risk lookup failed: %s", exc)
+        raise HTTPException(502, "OpenWeather is unavailable. Disaster risk could not be calculated.") from exc
 
-    if key:
-        try:
-            resp = await ctx.http.get(
-                "https://api.openweathermap.org/data/2.5/weather",
-                params={"lat": lat, "lon": lng, "appid": key, "units": "metric"},
-                timeout=6.0,
-            )
-            if resp.status_code < 400:
-                d = resp.json()
-                temp = float((d.get("main") or {}).get("temp") or temp)
-                humidity = float((d.get("main") or {}).get("humidity") or humidity)
-                wind = float((d.get("wind") or {}).get("speed") or wind)
-                rain1h = float((d.get("rain") or {}).get("1h") or 0.0)
-                rain3h = float((d.get("rain") or {}).get("3h") or 0.0)
-                w_list = d.get("weather") or []
-                if w_list:
-                    weather_desc = str(w_list[0].get("description") or weather_desc)
-                source = "openweather_live"
-        except Exception:
-            pass
+    main = d.get("main") or {}
+    wind_data = d.get("wind") or {}
+    weather_items = d.get("weather") or []
+    try:
+        temp = float(main["temp"])
+        humidity = float(main["humidity"])
+        wind = float(wind_data["speed"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(502, "OpenWeather returned incomplete weather data.") from exc
+    rain = d.get("rain") or {}
+    try:
+        rain1h = float(rain.get("1h", 0.0))
+        rain3h = float(rain.get("3h", 0.0))
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(502, "OpenWeather returned invalid precipitation data.") from exc
+    weather_desc = str(weather_items[0].get("description") or "") if weather_items else ""
 
     flood_risk = _clamp((rain1h * 18) + (rain3h * 10) + (15 if humidity > 90 else 0) + (8 if humidity > 75 else 0))
     fire_risk = _clamp(max(0.0, temp - 28.0) * 5.0 + max(0.0, 45.0 - humidity) * 1.2 + wind * 4.0)
-    earthquake_risk = 10
-    overall = _clamp((flood_risk * 0.45) + (fire_risk * 0.45) + (earthquake_risk * 0.1))
+    overall = _clamp((flood_risk + fire_risk) / 2)
     level = "high" if overall >= 70 else ("moderate" if overall >= 35 else "low")
 
     return {
         "lat": lat,
         "lng": lng,
         "floodRisk": flood_risk,
-        "earthquakeRisk": earthquake_risk,
+        "earthquakeRisk": None,
         "fireRisk": fire_risk,
         "overallScore": overall,
         "riskLevel": level,
         "weather": {"tempC": round(temp, 1), "humidity": round(humidity), "windMs": round(wind, 1), "description": weather_desc},
         "lastUpdated": datetime.now(timezone.utc).isoformat(),
-        "source": source,
+        "source": "openweather_live_weather_heuristic",
+        "seismicRiskAvailable": False,
     }
 
 
@@ -200,6 +178,7 @@ async def fda_interactions(request: Request, drug1: str = "", drug2: str = "") -
             timeout=6.0,
         )
         if resp.status_code == 200:
+            lookup_available = True
             for res in resp.json().get("results") or []:
                 di = res.get("drug_interactions")
                 text = di[0] if isinstance(di, list) and di else (di if isinstance(di, str) else "")
@@ -209,8 +188,15 @@ async def fda_interactions(request: Request, drug1: str = "", drug2: str = "") -
                         interactions.append(snippet)
                     if severity == "none":
                         severity = "moderate"
-    except Exception:
-        pass
+        elif resp.status_code == 404:
+            lookup_available = True
+        else:
+            raise RuntimeError(f"OpenFDA returned HTTP {resp.status_code}")
+    except Exception as exc:
+        lookup_available = False
+        if not interactions:
+            log.warning("OpenFDA drug-interaction lookup failed: %s", exc)
+            raise HTTPException(503, "OpenFDA is unavailable. No interaction result could be confirmed.") from exc
 
     return {
         "drug1": d1,
@@ -218,45 +204,22 @@ async def fda_interactions(request: Request, drug1: str = "", drug2: str = "") -
         "hasInteraction": len(interactions) > 0,
         "interactions": interactions,
         "severity": severity,
+        "lookupAvailable": lookup_available,
+        "source": "curated_reference" if interactions and not lookup_available else "openfda",
         "disclaimer": "Always consult a physician or pharmacist before starting, stopping, or combining medications.",
     }
 
 
-# ── 4. Blood Bank Search & Donor Registration ───────────────────────────────────────────────────
-class DonorRegisterBody(BaseModel):
-    name: str = Field(min_length=2, max_length=80)
-    bloodType: str = Field(min_length=2, max_length=5)
-    city: str = Field(min_length=2, max_length=60)
-    phone: Optional[str] = None
-
-
+# ── 4. Blood bank directories use live geospatial facility sources on the client ────────────────
 @router.get("/api/blood-bank/search")
 async def blood_bank_search(bloodType: str = "", city: str = "") -> dict[str, Any]:
-    bt = bloodType.strip().upper()
-    ct = city.strip().lower()
-    results = [
-        d
-        for d in _DONORS
-        if (not bt or d["bloodType"].upper() == bt) and (not ct or ct in d["city"].lower())
-    ]
-    return {"donors": results, "total": len(results)}
+    _ = (bloodType, city)
+    raise HTTPException(410, "Donor listings are not available. Use nearby blood-bank facilities from live location.")
 
 
 @router.post("/api/blood-bank/register", status_code=201)
-async def blood_bank_register(body: DonorRegisterBody, user: User = Depends(current_user)) -> dict[str, Any]:
-    donor = {
-        "id": f"donor_{int(time.time() * 1000)}",
-        "name": body.name.strip(),
-        "bloodType": body.bloodType.strip().upper(),
-        "city": body.city.strip(),
-        "phone": body.phone,
-        "userId": user.id,
-        "available": True,
-        "units": 1,
-        "lastDonated": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
-    }
-    _DONORS.insert(0, donor)
-    return {"success": True, "donor": donor}
+async def blood_bank_register() -> None:
+    raise HTTPException(410, "Donor registration is unavailable. This app lists blood-bank facilities only.")
 
 
 # ── 5. NGO & Disaster Relief Directory ──────────────────────────────────────────────────────────
@@ -268,66 +231,27 @@ class NgoContactBody(BaseModel):
 
 @router.get("/api/ngo")
 async def list_ngos(category: str = "all") -> dict[str, Any]:
-    cat = category.strip().lower()
-    results = _NGOS if (not cat or cat == "all") else [n for n in _NGOS if n["category"] == cat]
-    return {"ngos": results, "total": len(results)}
+    _ = category
+    raise HTTPException(503, "NGO directory is not configured. No listings are available.")
 
 
 @router.post("/api/ngo/contact")
-async def contact_ngo(body: NgoContactBody, user: User = Depends(current_user)) -> dict[str, Any]:
-    ngo = next((n for n in _NGOS if n["id"] == body.ngoId), None)
-    if not ngo:
-        raise HTTPException(404, "NGO not found")
-    return {
-        "success": True,
-        "ngo": ngo["name"],
-        "userId": user.id,
-        "message": f"Your request has been sent to {ngo['name']}. Their response coordinator will reach out shortly.",
-    }
+async def contact_ngo(body: NgoContactBody, user: User = Depends(current_user)) -> None:
+    _ = (body, user)
+    raise HTTPException(503, "NGO contact delivery is not configured. Your request was not sent.")
 
 
 # ── 6. ABDM / ABHA Digital Health ID ────────────────────────────────────────────────────────────
-class AbhaOtpBody(BaseModel):
-    aadhaarNumber: str = Field(min_length=12, max_length=12, pattern=r"^\d{12}$")
-
-
-class AbhaVerifyBody(BaseModel):
-    txnId: str = Field(min_length=4, max_length=80)
-    otp: str = Field(min_length=6, max_length=6, pattern=r"^\d{6}$")
-
-
 @router.post("/api/abdm/generate-otp")
-async def abdm_generate_otp(body: AbhaOtpBody, user: User = Depends(current_user)) -> dict[str, Any]:
-    txn_id = f"txn_{int(time.time())}_{uuid.uuid4().hex[:8]}"
-    return {
-        "success": True,
-        "txnId": txn_id,
-        "userId": user.id,
-        "message": "OTP sent to your Aadhaar-linked mobile number (use any 6 digits except 000000 in sandbox mode).",
-    }
+async def abdm_generate_otp(user: User = Depends(current_user)) -> None:
+    _ = user
+    raise HTTPException(503, "ABDM is not configured. No Aadhaar OTP was requested.")
 
 
 @router.post("/api/abdm/verify-otp")
-async def abdm_verify_otp(body: AbhaVerifyBody, request: Request, user: User = Depends(current_user)) -> dict[str, Any]:
-    if body.otp == "000000":
-        raise HTTPException(400, "Invalid OTP entered.")
-    rng = random.Random(f"{user.id}:{body.txnId}")
-    abha = f"{rng.randint(10, 99)}-{rng.randint(1000, 9999)}-{rng.randint(1000, 9999)}-{rng.randint(1000, 9999)}"
-    _ABHA_MEM[user.id] = abha
-    ctx = get_ctx(request)
-    if ctx.persist.enabled:
-        ctx.spawn(
-            ctx.persist.update(
-                "profiles",
-                {"uid": user.id},
-                {"abha_number": abha, "abha_linked_at": datetime.now(timezone.utc).isoformat()},
-            )
-        )
-    return {
-        "success": True,
-        "abhaNumber": abha,
-        "message": "ABHA Digital Health ID verified and linked to your Jeevan profile.",
-    }
+async def abdm_verify_otp(user: User = Depends(current_user)) -> None:
+    _ = user
+    raise HTTPException(503, "ABDM is not configured. No ABHA ID was created or linked.")
 
 
 # ── 7. Emergency Summary (Medical ID / QR / Emergency Contacts) & Medications ───────────────────
@@ -339,7 +263,7 @@ class EmergencyContactModel(BaseModel):
 
 
 class EmergencySummaryBody(BaseModel):
-    name: str = "Jeevan User"
+    name: str = ""
     bloodType: str = "Not specified"
     dob: str = ""
     allergies: list[str] = Field(default_factory=list)
@@ -349,16 +273,28 @@ class EmergencySummaryBody(BaseModel):
     showEmergencyContacts: bool = True
 
 
+async def _linked_abha_number(ctx: Context, user_id: str) -> Optional[str]:
+    if not ctx.persist.enabled:
+        return None
+    try:
+        rows = await ctx.persist.select("profiles", {"uid": f"eq.{user_id}", "limit": "1"})
+    except Exception as exc:
+        log.warning("Could not load the stored ABHA ID: %s", exc)
+        return None
+    value = rows[0].get("abha_number") if rows else None
+    return str(value) if value else None
+
+
 @router.get("/api/emergency-summary")
 async def get_my_emergency_summary(request: Request, user: User = Depends(current_user)) -> dict[str, Any]:
     ctx = get_ctx(request)
     if ctx.persist.enabled:
         rows = await ctx.persist.select("emergency_summaries", {"uid": f"eq.{user.id}", "limit": "1"})
         if rows:
-            return {**rows[0], "abhaNumber": _ABHA_MEM.get(user.id)}
+            return {**rows[0], "abhaNumber": await _linked_abha_number(ctx, user.id)}
     mem = _SUMMARIES_MEM.get(user.id) or {
         "uid": user.id,
-        "name": (user.email or "Jeevan User").split("@")[0],
+        "name": (user.email or "").split("@")[0],
         "bloodType": "Not specified",
         "dob": "",
         "allergies": [],
@@ -366,7 +302,7 @@ async def get_my_emergency_summary(request: Request, user: User = Depends(curren
         "currentMedications": [],
         "emergencyContacts": [],
     }
-    return {**mem, "abhaNumber": _ABHA_MEM.get(user.id)}
+    return {**mem, "abhaNumber": await _linked_abha_number(ctx, user.id)}
 
 
 @router.put("/api/emergency-summary")
@@ -918,52 +854,65 @@ async def _analyze_medical_document(
     *,
     instruction: str,
     context: str,
-    document_base64: str,
+    document_base64: Optional[str],
     mime_type: str,
     language: Optional[str],
+    response_schema: Optional[dict[str, Any]] = None,
 ) -> str:
-    """Run Gemini's vision input on an uploaded report or scan; never replace it with canned findings."""
+    """Run Gemini on supplied text and, when present, a medical image or document."""
     if not ctx.settings.gemini_api_key:
         raise HTTPException(503, "Medical image analysis is unavailable until GEMINI_API_KEY is configured.")
-    mime = mime_type.strip().lower()
-    if mime == "image/jpg":
-        mime = "image/jpeg"
-    if mime not in {"image/jpeg", "image/png", "image/webp", "application/pdf"}:
-        raise HTTPException(415, "Upload a PDF, JPEG, PNG, or WebP medical document.")
-
-    encoded = document_base64.strip()
-    if encoded.startswith("data:") and "," in encoded:
-        encoded = encoded.split(",", 1)[1]
-    try:
-        raw = base64.b64decode(encoded, validate=True)
-    except (ValueError, base64.binascii.Error) as exc:
-        raise HTTPException(400, "The uploaded file could not be read. Please choose it again.") from exc
-    if not raw:
-        raise HTTPException(400, "The uploaded file is empty.")
-    if len(raw) > 15 * 1024 * 1024:
-        raise HTTPException(413, "Medical document uploads must be 15 MB or smaller.")
+    file_part: Optional[dict[str, Any]] = None
+    if document_base64:
+        mime = mime_type.strip().lower()
+        if mime == "image/jpg":
+            mime = "image/jpeg"
+        if mime not in {"image/jpeg", "image/png", "image/webp", "application/pdf"}:
+            raise HTTPException(415, "Upload a PDF, JPEG, PNG, or WebP medical document.")
+        encoded = document_base64.strip()
+        if encoded.startswith("data:") and "," in encoded:
+            encoded = encoded.split(",", 1)[1]
+        try:
+            raw = base64.b64decode(encoded, validate=True)
+        except (ValueError, base64.binascii.Error) as exc:
+            raise HTTPException(400, "The uploaded file could not be read. Please choose it again.") from exc
+        if not raw:
+            raise HTTPException(400, "The uploaded file is empty.")
+        if len(raw) > 15 * 1024 * 1024:
+            raise HTTPException(413, "Medical document uploads must be 15 MB or smaller.")
+        file_part = {
+            "inlineData": {
+                "mimeType": mime,
+                "data": base64.b64encode(raw).decode("ascii"),
+            }
+        }
 
     language_name = _resolve_language_name(language)
     prompt = (
         f"{instruction}\n\n"
         f"Patient context: {context or 'None provided.'}\n"
         f"Respond in {language_name}. Use readable headings and complete sentences. "
-        "Only report information you can actually read in the supplied file. Mark uncertain or unreadable details clearly. "
+        "Only report details supported by the supplied file or well-established reference information. Mark uncertain or unreadable details clearly. "
         "Do not invent measurements, medications, diagnoses, or image findings. State that this is an informational AI review, not a diagnosis."
     )
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{ctx.settings.gemini_model}:generateContent"
+    parts: list[dict[str, Any]] = [{"text": prompt}]
+    if file_part is not None:
+        parts.append(file_part)
+    generation_config: dict[str, Any] = {
+        "temperature": 0.1,
+        "topP": 0.85,
+        "maxOutputTokens": 8192,
+    }
+    if response_schema is not None:
+        generation_config["responseMimeType"] = "application/json"
+        generation_config["responseSchema"] = response_schema
     response = await ctx.http.post(
         url,
         json={
             "systemInstruction": {"parts": [{"text": "You are a careful medical document assistant. Preserve the meaning and units of all clinical values."}]},
-            "contents": [{
-                "role": "user",
-                "parts": [
-                    {"text": prompt},
-                    {"inlineData": {"mimeType": mime, "data": base64.b64encode(raw).decode("ascii")}},
-                ],
-            }],
-            "generationConfig": {"temperature": 0.1, "topP": 0.85, "maxOutputTokens": 3200},
+            "contents": [{"role": "user", "parts": parts}],
+            "generationConfig": generation_config,
         },
         headers={"x-goog-api-key": ctx.settings.gemini_api_key},
         timeout=max(60.0, float(ctx.settings.llm_timeout_s)),
@@ -979,6 +928,22 @@ async def _analyze_medical_document(
     if not result:
         raise HTTPException(502, "The medical AI service returned no readable analysis. Please retry with a clearer file.")
     return result
+
+
+def _parse_gemini_json(text: str, error_message: str) -> dict[str, Any]:
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        start, end = text.find("{"), text.rfind("}")
+        if start < 0 or end <= start:
+            raise HTTPException(502, error_message)
+        try:
+            parsed = json.loads(text[start : end + 1])
+        except json.JSONDecodeError as exc:
+            raise HTTPException(502, error_message) from exc
+    if not isinstance(parsed, dict):
+        raise HTTPException(502, error_message)
+    return parsed
 
 
 async def _analyze_any_document(
@@ -1340,14 +1305,14 @@ async def ai_wellbeing(request: Request, user: User = Depends(current_user)) -> 
         raise HTTPException(503, "Sarah is temporarily unavailable because the AI service is not configured.")
     raw_history = body.get("history") if isinstance(body.get("history"), list) else []
     history: list[dict[str, str]] = []
-    for turn in raw_history[-8:]:
+    for turn in raw_history:
         if not isinstance(turn, dict):
             continue
         content = str(turn.get("text") or turn.get("content") or "").strip()
         if not content:
             continue
         role = "user" if str(turn.get("role") or "").lower() == "user" else "model"
-        history.append({"role": role, "content": content[:2000]})
+        history.append({"role": role, "content": content})
     language_name = _resolve_language_name(body.get("language"))
     system_instruction = (
         "You are Sarah, a warm, thoughtful AI companion. Answer the user's actual question across everyday topics, "
@@ -1367,7 +1332,7 @@ async def ai_wellbeing(request: Request, user: User = Depends(current_user)) -> 
             msg,
             history,
             system_instruction=system_instruction,
-            max_output_tokens=2200,
+            max_output_tokens=8192,
         ):
             chunks.append(token)
     except Exception as exc:
@@ -1450,17 +1415,104 @@ async def ai_diagnostic_imaging(request: Request, user: User = Depends(current_u
 
     ctx = get_ctx(request)
     if document:
-        assessment = await _analyze_medical_document(
+        schema = {
+            "type": "OBJECT",
+            "properties": {
+                "overallAssessment": {"type": "STRING"},
+                "urgencyLevel": {"type": "STRING"},
+                "confidenceScore": {"type": "NUMBER"},
+                "findings": {
+                    "type": "ARRAY",
+                    "items": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "finding": {"type": "STRING"},
+                            "description": {"type": "STRING"},
+                            "severity": {"type": "STRING"},
+                            "likelihood": {"type": "STRING"},
+                            "location": {"type": "STRING"},
+                            "clinicalSignificance": {"type": "STRING"},
+                            "followUp": {"type": "STRING"},
+                            "boundingBox": {
+                                "type": "OBJECT",
+                                "properties": {
+                                    "x": {"type": "NUMBER"},
+                                    "y": {"type": "NUMBER"},
+                                    "width": {"type": "NUMBER"},
+                                    "height": {"type": "NUMBER"},
+                                },
+                                "required": ["x", "y", "width", "height"],
+                            },
+                        },
+                        "required": [
+                            "finding",
+                            "description",
+                            "severity",
+                            "likelihood",
+                            "location",
+                            "clinicalSignificance",
+                            "followUp",
+                        ],
+                    },
+                },
+                "possibleConditions": {
+                    "type": "ARRAY",
+                    "items": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "condition": {"type": "STRING"},
+                            "likelihood": {"type": "STRING"},
+                            "description": {"type": "STRING"},
+                        },
+                        "required": ["condition", "likelihood", "description"],
+                    },
+                },
+                "recommendations": {
+                    "type": "ARRAY",
+                    "items": {"type": "STRING"},
+                },
+            },
+            "required": [
+                "overallAssessment",
+                "urgencyLevel",
+                "confidenceScore",
+                "findings",
+                "possibleConditions",
+                "recommendations",
+            ],
+        }
+        generated = await _analyze_medical_document(
             ctx,
             instruction=(
-                f"Review the uploaded {imaging_type} of the {body_region}. Describe only visible image quality and findings. "
-                "Separate observations from possible interpretations, and do not provide a diagnosis."
+                f"Review this uploaded {imaging_type} of the {body_region}. Return a careful, detailed informational review. "
+                "Separate visible observations from possible interpretations. Do not provide a definitive diagnosis. "
+                "For each finding, include a normalized boundingBox with x, y, width, and height from 0 to 100 only when "
+                "the finding is clearly visible and can be localized on the supplied image. Omit boundingBox for findings "
+                "that cannot be localized. Never invent a location or marker. Return empty findings if no finding is visible."
             ),
             context=clinical_context,
             document_base64=str(document),
             mime_type=str(body.get("mimeType") or "image/jpeg"),
             language=language,
+            response_schema=schema,
         )
+        result = _parse_gemini_json(
+            generated, "The AI service returned an unreadable imaging analysis. Please retry."
+        )
+        assessment = str(result.get("overallAssessment") or "")
+        findings = result.get("findings") if isinstance(result.get("findings"), list) else []
+        conditions = (
+            result.get("possibleConditions")
+            if isinstance(result.get("possibleConditions"), list)
+            else []
+        )
+        recommendations = (
+            result.get("recommendations")
+            if isinstance(result.get("recommendations"), list)
+            else []
+        )
+        urgency = str(result.get("urgencyLevel") or "Routine")
+        confidence = result.get("confidenceScore")
         provider = "gemini_vision"
     else:
         result = await _run_rag_clinical(
@@ -1471,6 +1523,11 @@ async def ai_diagnostic_imaging(request: Request, user: User = Depends(current_u
             language,
         )
         assessment = result["response"]
+        findings = []
+        conditions = []
+        recommendations = []
+        urgency = "Routine"
+        confidence = None
         provider = result["provider"]
 
     return {
@@ -1479,7 +1536,11 @@ async def ai_diagnostic_imaging(request: Request, user: User = Depends(current_u
         "overallAssessment": assessment,
         "summary": assessment,
         "response": assessment,
-        "recommendations": [
+        "findings": findings,
+        "possibleConditions": conditions,
+        "urgencyLevel": urgency,
+        "confidenceScore": confidence,
+        "recommendations": recommendations + [
             "Have a qualified radiologist or clinician review the original study before making care decisions.",
             "AI image review can miss subtle or urgent findings and does not replace a formal report.",
         ],
@@ -1525,40 +1586,137 @@ async def ai_medicine_analyzer(request: Request, user: User = Depends(current_us
     filename = str(body.get("filename") or "medicine_label").strip()
     language = body.get("language")
     ctx = get_ctx(request)
-    if document:
-        analysis = await _analyze_medical_document(
-            ctx,
-            instruction=(
-                "Read the medicine package or label. Identify the medicine name and active ingredients only when legible. "
-                "Explain the labeled use, warnings, and dosage exactly as printed. Clearly say when a detail cannot be read; do not infer a dose or recommend starting/stopping a medicine."
-            ),
-            context=medicine,
-            document_base64=str(document),
-            mime_type=str(body.get("mimeType") or "image/jpeg"),
-            language=language,
-        )
-        provider = "gemini_vision"
-    else:
-        result = await _run_rag_clinical(
+    if not ctx.settings.gemini_api_key and not document:
+        fallback = await _run_rag_clinical(
             ctx,
             user.id,
-            "Explain the medicine name provided using reliable general information. Note when the exact formulation or dosage is unknown. Do not invent package-specific ingredients.",
+            "Give cautious general information about this medicine. State that ingredient details depend on the exact brand and formulation. Do not invent package-specific ingredients or doses.",
             medicine,
             language,
         )
-        analysis = result["response"]
-        provider = result["provider"]
+        return {
+            "medicineName": medicine or filename,
+            "response": fallback["response"],
+            "analysis": fallback["response"],
+            "ingredients": [],
+            "uses": [],
+            "sideEffects": [],
+            "ayurvedicAlternatives": [],
+            "warnings": [],
+            "formulationCaveat": "Configure GEMINI_API_KEY to receive a structured, product-specific ingredient review.",
+            "disclaimer": "Verify medicine identity and directions with a pharmacist or clinician before use.",
+            "provider": fallback["provider"],
+            "language": language or "en",
+        }
+    schema = {
+        "type": "OBJECT",
+        "properties": {
+            "medicineName": {"type": "STRING"},
+            "response": {"type": "STRING"},
+            "ingredients": {
+                "type": "ARRAY",
+                "items": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "name": {"type": "STRING"},
+                        "type": {"type": "STRING"},
+                        "amount": {"type": "STRING"},
+                        "description": {"type": "STRING"},
+                        "confidence": {"type": "STRING"},
+                    },
+                    "required": ["name", "type", "amount", "description", "confidence"],
+                },
+            },
+            "uses": {
+                "type": "ARRAY",
+                "items": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "name": {"type": "STRING"},
+                        "description": {"type": "STRING"},
+                    },
+                    "required": ["name", "description"],
+                },
+            },
+            "sideEffects": {
+                "type": "ARRAY",
+                "items": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "name": {"type": "STRING"},
+                        "severity": {"type": "STRING"},
+                        "description": {"type": "STRING"},
+                    },
+                    "required": ["name", "severity", "description"],
+                },
+            },
+            "ayurvedicAlternatives": {
+                "type": "ARRAY",
+                "items": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "name": {"type": "STRING"},
+                        "traditionalUse": {"type": "STRING"},
+                        "evidence": {"type": "STRING"},
+                        "safetyNote": {"type": "STRING"},
+                    },
+                    "required": ["name", "traditionalUse", "evidence", "safetyNote"],
+                },
+            },
+            "warnings": {
+                "type": "ARRAY",
+                "items": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "name": {"type": "STRING"},
+                        "severity": {"type": "STRING"},
+                        "description": {"type": "STRING"},
+                    },
+                    "required": ["name", "severity", "description"],
+                },
+            },
+            "formulationCaveat": {"type": "STRING"},
+            "disclaimer": {"type": "STRING"},
+        },
+        "required": [
+            "medicineName", "response", "ingredients", "uses", "sideEffects",
+            "ayurvedicAlternatives", "warnings", "formulationCaveat", "disclaimer",
+        ],
+    }
+    generated = await _analyze_medical_document(
+        ctx,
+        instruction=(
+            "Analyze this medicine name and, if attached, its actual package label. Return detailed structured information. "
+            "Identify active and inactive ingredients only when the label or a reliable reference supports them; do not guess brand formulations. "
+            "Explain common uses, possible side effects, interaction and contraindication warnings. Include Ayurvedic or herbal options only as "
+            "traditional alternatives to discuss with a qualified clinician, state the evidence limits, and never claim they are equivalent or a replacement. "
+            "For a package image, distinguish readable label facts from general reference information and mark uncertain details. "
+            "Do not infer a dose, recommend starting/stopping a medicine, or create facts when the product identity is ambiguous. "
+            "If information is unavailable, return an empty list and explain that in response/formulationCaveat."
+        ),
+        context=medicine or filename,
+        document_base64=str(document) if document else None,
+        mime_type=str(body.get("mimeType") or "image/jpeg"),
+        language=language,
+        response_schema=schema,
+    )
+    result = _parse_gemini_json(
+        generated, "The AI service returned an unreadable medicine analysis. Please retry."
+    )
+    analysis = str(result.get("response") or "")
+    provider = "gemini_vision" if document else "gemini"
 
     return {
-        "medicineName": medicine or filename,
+        "medicineName": str(result.get("medicineName") or medicine or filename),
         "response": analysis,
         "analysis": analysis,
-        "ingredients": [],
-        "uses": [],
-        "sideEffects": [],
-        "ayurvedicAlternatives": [],
-        "warnings": [],
-        "disclaimer": "Verify medicine identity and directions with a pharmacist or clinician before use.",
+        "ingredients": result.get("ingredients") if isinstance(result.get("ingredients"), list) else [],
+        "uses": result.get("uses") if isinstance(result.get("uses"), list) else [],
+        "sideEffects": result.get("sideEffects") if isinstance(result.get("sideEffects"), list) else [],
+        "ayurvedicAlternatives": result.get("ayurvedicAlternatives") if isinstance(result.get("ayurvedicAlternatives"), list) else [],
+        "warnings": result.get("warnings") if isinstance(result.get("warnings"), list) else [],
+        "formulationCaveat": result.get("formulationCaveat") or "",
+        "disclaimer": result.get("disclaimer") or "Verify medicine identity and directions with a pharmacist or clinician before use.",
         "provider": provider,
         "language": language or "en",
     }

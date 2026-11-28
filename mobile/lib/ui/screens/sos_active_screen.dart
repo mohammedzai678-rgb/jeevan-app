@@ -121,10 +121,18 @@ class _SosActiveScreenState extends ConsumerState<SosActiveScreen>
     if (!mounted) return;
     setState(() => _loadingNearbyFacilities = true);
     try {
-      final facilities = await ref
-          .read(apiProvider)
-          .nearbyFacilities(lat, lng, radius: 5000)
-          .timeout(const Duration(seconds: 5));
+      final api = ref.read(apiProvider);
+      List<CareFacility> facilities;
+      try {
+        facilities = await api
+            .nearbyFacilities(lat, lng, radius: 5000)
+            .timeout(const Duration(seconds: 5));
+        if (facilities.isEmpty) {
+          facilities = await api.nearbyFacilitiesDirect(lat, lng, radius: 5000);
+        }
+      } catch (_) {
+        facilities = await api.nearbyFacilitiesDirect(lat, lng, radius: 5000);
+      }
       if (!mounted) return;
       setState(() {
         _nearbyFacilities = facilities.take(8).toList();

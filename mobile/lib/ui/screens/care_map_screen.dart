@@ -6,8 +6,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:url_launcher/url_launcher.dart';
 
-import '../../core/config.dart';
 import '../../core/theme.dart';
+import '../../data/api_client.dart' show friendlyError, haversineMeters;
 import '../../data/models.dart';
 import '../../state/providers.dart';
 import '../widgets/common.dart';
@@ -46,6 +46,16 @@ class _CareMapScreenState extends ConsumerState<CareMapScreen> {
   int _mapZoom = 13;
   String? _weatherTileUrl;
   String _weatherSource = '';
+
+  /// Bumped whenever the selected facility / route changes so an open details
+  /// sheet rebuilds with the live ETA.
+  final ValueNotifier<int> _detailsTick = ValueNotifier<int>(0);
+
+  @override
+  void dispose() {
+    _detailsTick.dispose();
+    super.dispose();
+  }
 
   @override
   void initState() {
@@ -118,40 +128,59 @@ class _CareMapScreenState extends ConsumerState<CareMapScreen> {
       _loadingFacilities = true;
       _error = null;
     });
+    final api = ref.read(apiProvider);
+    List<CareFacility> list = const [];
+    Object? failure;
     try {
-      final list = await ref
-          .read(apiProvider)
-          .nearbyFacilities(_lat, _lon, radius: _radius);
-      if (!mounted) return;
+      list = await api.nearbyFacilities(_lat, _lon, radius: _radius);
+    } catch (e) {
+      failure = e;
+    }
+    if (list.isEmpty) {
+      // Backend unavailable or empty: ask OpenStreetMap straight from the phone.
+      try {
+        list = await api.nearbyFacilitiesDirect(_lat, _lon, radius: _radius);
+        failure = null;
+      } catch (e) {
+        failure ??= e;
+      }
+    }
+    if (!mounted) return;
+    if (list.isEmpty && failure != null) {
       setState(() {
-        _facilities = list;
+        _error = friendlyError(failure!);
         _loadingFacilities = false;
       });
-      if (list.isNotEmpty) {
-        final keep = _selected != null
-            ? list.where((f) => f.id == _selected!.id).firstOrNull
-            : null;
-        await _selectFacility(keep ?? list.first);
-      } else {
-        setState(() {
-          _selected = null;
-          _route = null;
-        });
-      }
-    } catch (e) {
-      if (!mounted) return;
+      return;
+    }
+    setState(() {
+      _facilities = list;
+      _loadingFacilities = false;
+    });
+    if (list.isNotEmpty) {
+      final keep = _selected != null
+          ? list.where((f) => f.id == _selected!.id).firstOrNull
+          : null;
+      await _selectFacility(keep ?? list.first);
+    } else {
       setState(() {
-        _error = e.toString();
-        _loadingFacilities = false;
+        _selected = null;
+        _route = null;
       });
     }
   }
 
-  Future<void> _selectFacility(CareFacility facility) async {
+  /// Selects a facility and loads its route. When [showDetails] is true (user
+  /// tapped a map dot or list row) the full details sheet opens immediately.
+  Future<void> _selectFacility(CareFacility facility,
+      {bool showDetails = false}) async {
     setState(() {
       _selected = facility;
+      _route = null;
       _loadingRoute = true;
     });
+    _detailsTick.value++;
+    if (showDetails) _showFacilityDetails(facility);
     try {
       final route = await ref.read(apiProvider).emergencyRoute(
             originLat: _lat,
@@ -166,8 +195,141 @@ class _CareMapScreenState extends ConsumerState<CareMapScreen> {
       });
     } catch (_) {
       if (!mounted || _selected?.id != facility.id) return;
-      setState(() => _loadingRoute = false);
+      // Offline / server error: show a straight-line estimate instead of nothing.
+      final straight = haversineMeters(_lat, _lon, facility.lat, facility.lon);
+      final road = (straight * 1.3).round();
+      setState(() {
+        _route = EmergencyRouteInfo(
+          source: 'estimated',
+          distanceMeters: road,
+          travelTimeSeconds: math.max(60, road ~/ 10),
+          points: [
+            (lat: _lat, lon: _lon),
+            (lat: facility.lat, lon: facility.lon),
+          ],
+        );
+        _loadingRoute = false;
+      });
     }
+    _detailsTick.value++;
+  }
+
+  /// Bottom sheet with every detail we have for the tapped facility.
+  void _showFacilityDetails(CareFacility facility) {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      backgroundColor: Palette.bg,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (sheetContext) => DraggableScrollableSheet(
+        expand: false,
+        initialChildSize: 0.72,
+        minChildSize: 0.4,
+        maxChildSize: 0.95,
+        builder: (_, controller) => ValueListenableBuilder<int>(
+          valueListenable: _detailsTick,
+          builder: (_, __, ___) {
+            final f = _selected ?? facility;
+            return ListView(
+              controller: controller,
+              padding: const EdgeInsets.fromLTRB(16, 10, 16, 24),
+              children: [
+                Center(
+                  child: Container(
+                    width: 42,
+                    height: 4,
+                    margin: const EdgeInsets.only(bottom: 12),
+                    decoration: BoxDecoration(
+                      color: Palette.outline,
+                      borderRadius: BorderRadius.circular(99),
+                    ),
+                  ),
+                ),
+                _buildSelectedRouteCard(f),
+                const SizedBox(height: 12),
+                _buildFacilityInfoCard(f),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  Widget _buildFacilityInfoCard(CareFacility f) {
+    Widget row(IconData icon, String label, String value, {Color? color}) {
+      if (value.trim().isEmpty) return const SizedBox.shrink();
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 6),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Icon(icon, size: 18, color: color ?? Palette.teal),
+            const SizedBox(width: 10),
+            SizedBox(
+              width: 82,
+              child: Text(label,
+                  style: const TextStyle(
+                      color: Palette.textDim,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700)),
+            ),
+            Expanded(
+              child: Text(value,
+                  style: const TextStyle(
+                      color: Palette.text,
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w600)),
+            ),
+          ],
+        ),
+      );
+    }
+
+    final typeLabel = f.type.isEmpty
+        ? 'Hospital'
+        : f.type[0].toUpperCase() + f.type.substring(1);
+    final km = f.distanceMeters != null
+        ? '${(f.distanceMeters! / 1000).toStringAsFixed(1)} km straight-line'
+        : '';
+    return GlassCard(
+      padding: const EdgeInsets.fromLTRB(16, 10, 16, 10),
+      color: Palette.surface,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Padding(
+            padding: EdgeInsets.only(top: 4, bottom: 4),
+            child: Text('FACILITY DETAILS',
+                style: TextStyle(
+                    color: Palette.teal,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w800,
+                    letterSpacing: 0.8)),
+          ),
+          row(Icons.local_hospital_rounded, 'Type', typeLabel),
+          row(Icons.emergency_rounded, 'Emergency',
+              f.emergency ? 'ER / trauma care available' : 'Not listed as ER',
+              color: f.emergency ? Palette.red : Palette.textDim),
+          row(Icons.schedule_rounded, 'Hours',
+              f.open24x7 ? 'Open 24 × 7' : 'Hours not listed'),
+          row(Icons.place_rounded, 'Address',
+              f.address.isNotEmpty ? f.address : 'Address not listed'),
+          row(Icons.call_rounded, 'Phone',
+              f.phone.isNotEmpty ? f.phone : 'No number listed (use 108)',
+              color: Palette.green),
+          row(Icons.straighten_rounded, 'Distance', km),
+          row(Icons.my_location_rounded, 'Coordinates',
+              '${f.lat.toStringAsFixed(5)}, ${f.lon.toStringAsFixed(5)}'),
+          row(Icons.storage_rounded, 'Data source',
+              f.source.isEmpty ? '' : f.source.toUpperCase(),
+              color: Palette.blue),
+        ],
+      ),
+    );
   }
 
   Future<void> _loadWeatherLayer() async {
@@ -302,35 +464,45 @@ class _CareMapScreenState extends ConsumerState<CareMapScreen> {
                     Positioned.fill(
                         child: CustomPaint(
                             painter: _GeographicRoutePainter(routePoints))),
-                  ..._facilities.map((facility) {
+                  ...([
+                    ..._facilities.where((f) => f.id != _selected?.id),
+                    ..._facilities.where((f) => f.id == _selected?.id),
+                  ]).map((facility) {
                     final point = _mapOffset(
                         facility.lat, facility.lon, centerX, centerY);
-                    if (point.dx < -16 ||
-                        point.dy < -25 ||
-                        point.dx > width + 16 ||
-                        point.dy > height + 10) {
+                    if (point.dx < -22 ||
+                        point.dy < -30 ||
+                        point.dx > width + 22 ||
+                        point.dy > height + 22) {
                       return const SizedBox.shrink();
                     }
+                    final isSel = facility.id == _selected?.id;
+                    final dot = isSel ? 20.0 : 15.0;
                     return Positioned(
-                      left: point.dx - 8,
-                      top: point.dy - 8,
-                      child: InkResponse(
-                        onTap: () => _selectFacility(facility),
-                        radius: 18,
-                        child: Container(
-                          width: facility.id == _selected?.id ? 16 : 11,
-                          height: facility.id == _selected?.id ? 16 : 11,
-                          decoration: BoxDecoration(
-                            color: facility.id == _selected?.id
-                                ? Palette.amber
-                                : (facility.emergency
-                                    ? Palette.red
-                                    : Palette.teal),
-                            shape: BoxShape.circle,
-                            border: Border.all(color: Colors.white, width: 2),
-                            boxShadow: const [
-                              BoxShadow(color: Colors.black26, blurRadius: 3),
-                            ],
+                      left: point.dx - 22,
+                      top: point.dy - 22,
+                      width: 44,
+                      height: 44,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: () =>
+                            _selectFacility(facility, showDetails: true),
+                        child: Center(
+                          child: Container(
+                            width: dot,
+                            height: dot,
+                            decoration: BoxDecoration(
+                              color: isSel
+                                  ? Palette.amber
+                                  : (facility.emergency
+                                      ? Palette.red
+                                      : Palette.teal),
+                              shape: BoxShape.circle,
+                              border: Border.all(color: Colors.white, width: 2),
+                              boxShadow: const [
+                                BoxShadow(color: Colors.black38, blurRadius: 4),
+                              ],
+                            ),
                           ),
                         ),
                       ),
@@ -1003,7 +1175,7 @@ class _CareMapScreenState extends ConsumerState<CareMapScreen> {
       padding: const EdgeInsets.all(14),
       color: isSelected ? Palette.surfaceHi : Palette.surface,
       borderColor: isSelected ? Palette.teal : Palette.outline,
-      onTap: () => _selectFacility(f),
+      onTap: () => _selectFacility(f, showDetails: true),
       child: Row(
         children: [
           Container(

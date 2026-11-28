@@ -42,6 +42,7 @@ class StickBleService {
   bool _wantConnected = false;
   bool _linkEstablished = false;
   bool _reconnectQueued = false;
+  int _reconnectAttempts = 0;
   final StringBuffer _buffer = StringBuffer();
 
   void _set(StickBleState value) {
@@ -54,36 +55,78 @@ class StickBleService {
   Future<void> scan() async {
     if (!await supported)
       throw StateError('Bluetooth LE is not supported on this phone.');
+    final adapterState = await FlutterBluePlus.adapterState.first.timeout(
+      const Duration(seconds: 5),
+      onTimeout: () => BluetoothAdapterState.unknown,
+    );
+    if (adapterState != BluetoothAdapterState.on) {
+      throw StateError('Turn on Bluetooth, then scan for the walking stick.');
+    }
+
+    await _scanSub?.cancel();
     _set(StickBleState.scanning);
     final seen = <String, StickBleDevice>{};
-    await _scanSub?.cancel();
+    _found.add(const []);
     _scanSub = FlutterBluePlus.scanResults.listen((results) {
       for (final result in results) {
         final name = result.device.platformName.isNotEmpty
             ? result.device.platformName
             : result.advertisementData.advName;
-        if (!name.toLowerCase().contains('stick')) continue;
+        final normalizedName = name.toLowerCase();
+        final isStickName = normalizedName.contains('stick') ||
+            normalizedName.contains('walking');
+        final isUnnamedStick = name.isEmpty &&
+            result.advertisementData.serviceUuids.any(
+              (uuid) => uuid.str.toLowerCase() == Config.bleService,
+            );
+        if (!isStickName && !isUnnamedStick) continue;
         seen[result.device.remoteId.str] = StickBleDevice(
           result.device.remoteId.str,
-          name,
+          name.isEmpty ? 'Jeevan-Stick' : name,
           result.rssi,
         );
       }
       _found
           .add(seen.values.toList()..sort((a, b) => b.rssi.compareTo(a.rssi)));
     });
-    await FlutterBluePlus.startScan(
-      withServices: [Guid(Config.bleService)],
-      timeout: const Duration(seconds: 10),
-      androidScanMode: AndroidScanMode.lowLatency,
-    );
-    await FlutterBluePlus.isScanning.where((scanning) => !scanning).first;
-    if (current == StickBleState.scanning) _set(StickBleState.idle);
+
+    try {
+      // Do not filter at the Android scanner: some ESP32 stacks put the service
+      // UUID in the scan response, which Android may deliver separately.
+      await FlutterBluePlus.startScan(
+        timeout: const Duration(seconds: 12),
+        androidScanMode: AndroidScanMode.lowLatency,
+      );
+      await FlutterBluePlus.isScanning
+          .where((scanning) => !scanning)
+          .first
+          .timeout(const Duration(seconds: 15));
+    } finally {
+      if (FlutterBluePlus.isScanningNow) {
+        try {
+          await FlutterBluePlus.stopScan();
+        } catch (_) {}
+      }
+      await _scanSub?.cancel();
+      _scanSub = null;
+      if (current == StickBleState.scanning) _set(StickBleState.idle);
+    }
+  }
+
+  Future<void> stopScan() async {
+    try {
+      if (FlutterBluePlus.isScanningNow) await FlutterBluePlus.stopScan();
+    } finally {
+      await _scanSub?.cancel();
+      _scanSub = null;
+      if (current == StickBleState.scanning) _set(StickBleState.idle);
+    }
   }
 
   Future<void> connect(String remoteId) async {
     _wantConnected = true;
     _linkEstablished = false;
+    _reconnectAttempts = 0;
     _set(StickBleState.connecting);
     final device = BluetoothDevice.fromId(remoteId);
     _device = device;
@@ -125,8 +168,19 @@ class StickBleService {
 
   void _scheduleReconnect(BluetoothDevice device) {
     if (_reconnectQueued) return;
+    if (_reconnectAttempts >= 3) {
+      _wantConnected = false;
+      _linkEstablished = false;
+      _teardownCharacteristics();
+      connectedName = null;
+      connectedId = null;
+      _set(StickBleState.idle);
+      return;
+    }
+    final delay = Duration(seconds: 2 + (_reconnectAttempts * 2));
+    _reconnectAttempts++;
     _reconnectQueued = true;
-    unawaited(Future<void>.delayed(const Duration(seconds: 2), () async {
+    unawaited(Future<void>.delayed(delay, () async {
       _reconnectQueued = false;
       if (!_wantConnected) return;
       try {
@@ -234,6 +288,7 @@ class StickBleService {
   Future<void> disconnect() async {
     _wantConnected = false;
     _linkEstablished = false;
+    _reconnectAttempts = 0;
     await _store.setLastStickBleId(null);
     try {
       await _device?.disconnect();
